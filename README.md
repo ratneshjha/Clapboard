@@ -1,6 +1,6 @@
 # Local Director
 
-Turn a story into a storyboard, stills and AI video clips with ComfyUI and a local LLM.
+Turn a story into a storyboard, stills and AI video clips with ComfyUI and a local LLM. Current version: **v7p**.
 
 Your story -> beats -> dialogue -> stills -> MiniMax H3 clips in ComfyUI -> one finished film.
 
@@ -13,6 +13,9 @@ Your story -> beats -> dialogue -> stills -> MiniMax H3 clips in ComfyUI -> one 
 - **Makes the stills** with Qwen-Image 2.1, P-H3 or Ideogram. The writer writes each scene's image prompt in the format that model expects.
 - **Makes the video clips** with a MiniMax H3 workflow in ComfyUI, then joins them into one film.
 - **Plans the music.** The Music tab writes a score plan with ready-to-paste MiniMax Music prompts.
+- **Keeps shots cutting together.** Each place gets a fixed layout, each scene says who stands where (180-degree rule), and a director pass picks shot size, angle, camera move and clip length.
+- **Lets you test before you spend.** Draft clips at a small size, a risk score that flags the hardest shots, and a continuity check that can add a bridging shot.
+- **Keeps voices and finishes the film.** Voice samples keep each person's voice, subtitles come out as an `.srt`, and **Export for editor** hands the clips, an EDL and a shot list to DaVinci Resolve.
 - You can upload your own start image for any clip.
 
 Everything runs on your own PC. The writer can be Ollama (offline), Gemini, or any NVIDIA / OpenAI-compatible service.
@@ -49,10 +52,11 @@ The "Second pass" checkbox re-checks logic and Hindi. It is off by default becau
    should be in it (they are pre-selected by name and age). Keeping 2-4 per scene works best; 9 pictures is the limit.
    ![Storyboard tab](docs/storyboard.webp)
 3. Check the dialogue, tick **Approved** (or Approve all).
-4. Render **scenes 1 and 2 first** and watch them. Then **Render remaining** and **Join film**.
+4. Render **scenes 1 and 2 first** and watch them (as drafts if you like). Then **Render remaining** and **Join film**.
 
 Only the selected pictures are sent to MiniMax. A scene marked "continue" also has the previous clip's last frame
-pinned as its first frame, so render scenes in order. A change of age always starts a new shot.
+pinned as its first frame, so render scenes in order. A change of age always starts a new shot. If chained clips get
+soft, use a **Match** start or start every clip from its approved still (see "Sharper joins between clips").
 Scenes with a child are kept age-appropriate and rendered without any LoRA. Body-shape LoRAs are never applied.
 
 ## ComfyUI
@@ -90,6 +94,9 @@ You can edit the sets in the box and change size, angle, side, facing and pose i
 ### Camera movement and shot type (v7g)
 Every scene now has **size, angle, shot type** (single, two-shot, group, over-the-shoulder, point of view, insert) and **camera move** (static, push in, pan, tracking, handheld and so on) as dropdowns. The writer plans them with the staging, and the storyboard cards show them as short tags (WS, MCU, CU, OTS). Camera moves go into the video prompt only, not the still.
 
+### Director pass (v7l)
+After the scenes are written, a second writer call reads each scene and its neighbours and picks **shot size, angle, shot type, camera move and clip length**, with a one-line reason shown on the scene. It runs automatically after planning (switch on the Story tab) or from Tools -> **Director pass: choose the camera for each scene**. Shots you set by hand are never changed.
+
 ### Add a shot here (v7g)
 Open any scene and press **+ Shot after**. The new shot starts in the same place with the same people, outfits and positions, so you can add a cutaway or a reaction without redoing the staging.
 
@@ -114,6 +121,17 @@ A video clip carries about 10 seconds of speech (roughly 20 words, 2 to 3 short 
 ### Music tab
 "3 · Music" reads your scenes and writes a score plan: cues (scene ranges with times), a MiniMax Music style prompt and a structure (lyrics box, tags only) for each, plus level and fades. Edit any cue; there are copy buttons for each box.
 
+### Voice samples (v7m)
+On the Story tab, under a person's photo, add a **5 to 15 second voice sample** in the same language as the dialogue: one clear, calm sentence with no background sound. Every scene where that person speaks sends the sample to MiniMax H3 as `<Audio n>`, so the voice stays the same from clip to clip. Without a sample, H3 invents a voice each time.
+
+### Subtitles (v7m)
+Tools -> **Make subtitles (.srt)** writes a subtitle file timed from your clips, optionally translated into another language, and a copy of the film with the subtitles inside.
+
+### Continuity check and "Add a shot to fix this" (v7m, v7n)
+Storyboard tab -> Tools -> **Check continuity**. A script supervisor read of the written scenes lists problems such as clothes, props, light, time and screen side, with a suggested fix. They appear in the **Continuity notes** card above the scenes. Click a scene number to open it.
+- **Add a shot to fix this** asks the writer for one short bridging shot (3 to 6 seconds, for example "Maya walks into the changing room"), planned from the shots before and after and from the note. Nothing is added until you confirm. The shot is inserted in the right place with the same people and positions, gets the outfit that makes the cut work, and is written as a normal scene. It starts unapproved, so nothing renders until you read it and tick Approved. Delete it if you don't like it.
+- **Ignore** hides a note you decide is not a mistake. Notes stay until you run the check again, and they follow their scenes when shots are added.
+
 ### Draft clips, risky-shot tests and a clearer prompt (v7o)
 Based on the "plan, lock, test, generate, review, fix" method in the MiniMax H3 director workflow notes.
 - **Draft, then final.** *Draft clip* renders the scene small (Setup > MiniMax video > Draft width and height, 1344 × 768 by default) so you can check the shot quickly. *Make this draft final* renders the same shot again at full size with the **same seed**. On the board, *Draft remaining* drafts every scene without a clip, and *Make N drafts final* upgrades them in story order, so each final continues from the previous final. *Join film* asks before joining drafts and makes a rough cut.
@@ -125,9 +143,17 @@ Pinning the last frame of a clip as the next clip's first frame copies its softn
 - **Start every clip from its approved still** (Tools menu, a project switch). A scene with an approved still opens on that still instead of the previous clip's last frame. Stills already follow each other, so positions stay aligned, and a still is sharper than a decoded video frame. Scenes without an approved still keep their normal start.
 - **Match start** (per scene, or *All scenes: Match start* in Tools). The clip starts fresh and sharp from your references, nothing is pinned, and the previous clip's last frame is added only as a *guide* picture: keep the place, who stands where, their clothes and the light, but not the framing or softness. Join does not drop a frame for these scenes. If the previous clip has not been rendered yet, the scene says so.
 
+### Speech and language fixes (v7p)
+- **Only the project's language is spoken.** When a scene has dialogue, a quoted line inside "What happens" (for example `He says: 'Everything here is dry'`) is replaced by "speaks the line given in the dialogue", so the video model no longer says it a second time in English. The prompt also states that everyone speaks only the project's language. Quotes that are not speech, such as a sign, are left alone.
+- **No invented speech.** Each dialogue line gets a time slot in the clip (estimated at about 2.2 words a second, with a short lead-in before the first line), and the prompt says the dialogue lines are the only speech: nobody says anything before the first line, between lines or after the last one. The soundscape asks for no voices apart from the dialogue, and a voice sample is never repeated back. If lines drift, adjust `SPEECH_LEAD_IN`, `SPEECH_GAP` and the words-per-second rate near the top of the speech section in `h3.py`.
+- **Older projects with voice samples open again.** A voice sample saved in an older format no longer raises an error when the project loads; it is converted and saved back.
+- **If extra speech still appears:** render the scene once without that character's voice sample (a different, clearer sample usually fixes it), and change verbs like "explains" or "argues" in "What happens" to physical actions such as "stands", "looks" or "gestures".
+
 ## Known limits
 - Image models do not always obey positions. Staging makes the prompts consistent, but if a still flips the people, use a place photo for that location and remake that still.
 - Voices stay the same only for people who have a voice sample (Story tab, under their photo). Without one, H3 invents the voice each time.
+- **Match** start asks the video model to use the previous frame as a guide only; if positions still drift, start from the approved still instead. A clip that starts from a fresh still or a Match start cuts rather than carrying on the exact motion of the one before.
+- Drafts only change the picture size, not the number of sampling steps. If a final looks different from its draft, render it again.
 - Faces and clothes can drift over long "continue" chains; use a new shot every few scenes.
 - Long films are planned in chunks, so planning takes several writer calls. A small Ollama context size can cut a plan short; raise "Context size" in Setup (for example 32768) for long stories.
 - Tested with stand-in services and the author's own ComfyUI workflows. Your workflows may need their fields mapped in Setup.
@@ -143,13 +169,8 @@ The red message says which service failed and why. The last raw reply is saved i
 3. Unzip the new files over the old folder. Keep your `data` folder - it holds your projects and settings.
 4. Double-click `start.bat`.
 
-### Continuity check and "Add a shot to fix this"
-Storyboard tab -> Tools -> **Check continuity**. A script supervisor read of the written scenes lists problems such as clothes, props, light, time and screen side, with a suggested fix. They appear in the **Continuity notes** card above the scenes. Click a scene number to open it.
-- **Add a shot to fix this** asks the writer for one short bridging shot (3 to 6 seconds, for example "Maya walks into the changing room"), planned from the shots before and after and from the note. Nothing is added until you confirm. The shot is inserted in the right place with the same people and positions, gets the outfit that makes the cut work, and is written as a normal scene. It starts unapproved, so nothing renders until you read it and tick Approved. Delete it if you don't like it.
-- **Ignore** hides a note you decide is not a mistake. Notes stay until you run the check again, and they follow their scenes when shots are added.
-
 ## Changelog
-- **v7p** *Start every clip from its approved still* (project switch) and a *Match* start (fresh clip, previous last frame only as a guide), to stop the softness that builds up when clips are chained.
+- **v7p** *Start every clip from its approved still* (project switch) and a *Match* start (fresh clip, previous last frame only as a guide), to stop the softness that builds up when clips are chained. Speech fixes: only the project's language is spoken, dialogue lines get time slots and the prompt forbids other speech, and projects with an older voice-sample format load again.
 - **v7o** Draft and final clips (same seed), a risk score with ⚠ badges and *Test the riskiest first*, ★ Key scene, times inside the action for clips of 6 s or more, and an Avoid line (with a film-wide *Always avoid* box).
 - **v7n** Continuity notes get an **Add a shot to fix this** button (the writer plans one short bridging shot, only after you confirm) and an **Ignore** button. Notes remember their scenes by id, so the numbers stay right after shots are added.
 - **v7m** Voice samples: add a 5-15 second voice sample to a person's photo (same language as the dialogue) and every scene where they speak sends it to MiniMax H3 as `<Audio n>`, so the voice stays the same. Subtitles: Tools -> Make subtitles writes an `.srt` timed from your clips, optionally translated, and a copy of the film with the subtitles inside. Continuity check: a script-supervisor read of the written scenes with a fix for each problem.
