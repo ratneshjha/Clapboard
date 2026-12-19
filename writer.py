@@ -889,6 +889,220 @@ def staging_plan(llm, proj, scene_numbers, notify=None, cancelled=None):
     return {k: v for k, v in out.items() if k in scene_numbers}
 
 
+DIRECTOR = """You are the director of photography of the film "@TITLE@". The scenes are now fully written. Read each shot below
+(what happens, who speaks, where people stand) together with the shots before and after it, and choose the camera that does
+the most for THAT moment.
+
+LOOK OF THE FILM: @STYLE@
+
+For every shot give:
+- "shot_size": exactly one of: establishing wide | wide | medium | medium close-up | close-up | over-the-shoulder | insert
+- "angle": eye level | low angle | high angle (eye level unless power or feeling needs more)
+- "shot_type": exactly one of: single | two-shot | group | over-the-shoulder | point of view | insert
+- "move": exactly one of: static | push in | pull out | pan left | pan right | tilt up | tilt down | tracking | handheld | crane up | orbit
+- "seconds": the clip length in seconds (3 to 20), or null to keep the film's default. Never shorter than the dialogue needs
+  ("min_seconds"). Give a quiet look or a pause a little more time; a quick reaction less.
+- "camera": one short plain sentence for the video prompt that describes exactly the size and move you chose (for example
+  "Slow push in on her face." or "Locked-off camera, no movement."). It must never contradict "move". If a shot has
+  "camera_by_hand", the person wrote that text: set "camera" to null and choose a "move" that agrees with it.
+- "why": one short sentence saying why this camera suits the shot.
+
+RULES:
+- Choose from what is written: a confession gets a slow push in on the speaker, an argument cuts between singles, a walk gets
+  tracking, a key object gets an insert, a new place opens on an establishing wide.
+- Keep the 180-degree rule: people stay on the sides of the frame given in "staging".
+- Vary the sizes: never three shots in a row with the same size. Do not move the camera in every shot; most dialogue is static.
+- A shot with two people talking to each other is a two-shot, over-the-shoulder or a single, never a close-up of nobody.
+
+SHOTS BEFORE AND AFTER THIS GROUP (already decided or still to come, for context only):
+@CONTEXT@
+
+SHOTS TO DECIDE:
+@SHOTS@
+
+Return JSON:
+{"shots": [{"n": 1, "shot_size": "wide", "angle": "eye level", "shot_type": "two-shot", "move": "static", "seconds": null, "camera": "Locked-off wide shot, no movement.", "why": "..."}]}"""
+
+
+def _speech_min_seconds(b):
+    import h3
+    words = sum(len(w.split()) for _, _, w in h3.parse_dialogue(b.get("dialogue", "")))
+    return max(3, -(-words // 2)) if words else 3  # about 2 words a second, as the dialogue limit
+
+
+def _shot_line(proj, i, full):
+    b = proj["beats"][i]
+    d = {"n": i + 1, "title": b.get("title", ""), "location": b.get("location", ""),
+         "people": [staging.shown(c) for c in b.get("characters", [])],
+         "now": {"shot_size": b.get("shot_size", ""), "angle": b.get("angle", ""), "shot_type": b.get("shot_type", ""),
+                 "move": b.get("move", "")}}
+    if full:
+        d.update({"happens": (b.get("action") or b.get("summary") or "")[:400], "dialogue": (b.get("dialogue") or "")[:400],
+                  "staging": staging.text(proj, b)[:300] if b.get("blocking") else "",
+                  **({"camera_by_hand": b["camera"]} if b.get("camera_hand") and b.get("camera") else
+                     ({"camera_now": b["camera"]} if b.get("camera") else {})),
+                  "default_seconds": beat_seconds(proj, b), "min_seconds": _speech_min_seconds(b)})
+    else:
+        d["happens"] = (b.get("summary") or b.get("action") or "")[:160]
+    return json.dumps(d, ensure_ascii=False)
+
+
+def director_pass(llm, proj, indexes, notify=None, cancelled=None):
+    """The writer reads the written shots (and the neighbours) and picks the camera for the beats in `indexes`.
+    Returns {beat_number: {...}}. Beats outside `indexes` are shown for context only."""
+    n = len(proj["beats"])
+    around = [k for k in (indexes[0] - 2, indexes[0] - 1, indexes[-1] + 1, indexes[-1] + 2) if 0 <= k < n and k not in indexes]
+    context = "\n".join("- " + _shot_line(proj, k, False) for k in around) or "(none)"
+    shots = "\n".join(_shot_line(proj, i, True) for i in indexes)
+    user = fill(DIRECTOR, TITLE=proj.get("title") or proj["name"],
+                STYLE=proj.get("style_bible") or proj.get("style_pref") or "natural", CONTEXT=context, SHOTS=shots)
+    d = chat_json(llm, SYSTEM, user, "shots", notify, cancelled)
+    out = {}
+    for x in d["shots"]:
+        try:
+            k = int(x.get("n"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if k - 1 in indexes:
+            out[k] = x
+            lo = _speech_min_seconds(proj["beats"][k - 1])
+            try:
+                if x.get("seconds") is not None and int(float(x["seconds"])) < lo:
+                    x["seconds"] = lo  # never cut the dialogue short
+            except (TypeError, ValueError):
+                x["seconds"] = None
+    return out
+
+
+def translate_lines(llm, proj, lines, language, notify=None, cancelled=None):
+    """Translate spoken lines (a list of strings) into `language`. Returns a list of the same length."""
+    out = []
+    for k in range(0, len(lines), 30):
+        part = lines[k:k + 30]
+        if notify:
+            notify(f"Translating subtitles into {language} ({min(len(lines), k + 30)}/{len(lines)})")
+        user = (f'Translate each numbered line of film dialogue from {proj.get("language") or "Hindi"} into natural, short '
+                f'{language} subtitles. Keep names. One output line per input line, same order, no notes.\n\n'
+                + "\n".join(f"{i + 1}. {t}" for i, t in enumerate(part))
+                + '\n\nReturn JSON: {"lines": ["...", "..."]}')
+        got = None
+        for _ in range(2):
+            d = chat_json(llm, SYSTEM, user, "lines", notify, cancelled)
+            if isinstance(d["lines"], list) and len(d["lines"]) == len(part):
+                got = [str(x).strip() for x in d["lines"]]
+                break
+        if got is None:
+            raise RuntimeError("The writer returned the wrong number of translated lines. Try again.")
+        out += got
+    return out
+
+
+CONTINUITY = """You are the script supervisor of the film "@TITLE@". Read the shots of each scene below, in order, and find
+CONTINUITY MISTAKES a viewer would notice when the shots are cut together: a person's clothes or hair that change without a
+reason, a prop that appears, disappears or changes hands, light or time of day that jumps, weather, a person on the wrong
+side of the frame or looking the wrong way for the dialogue, someone in a shot who has left, a wrong age.
+
+LOOK OF THE FILM: @STYLE@
+
+Only report a real problem that you can point to in the text. Do not invent problems and do not comment on style. If a scene
+has no problems, report nothing for it. For each problem give the beat numbers involved, a short "kind" (wardrobe | prop |
+light | time | position | eyeline | person | other), "problem" (one sentence) and "fix" (one concrete change to the text of one
+named beat).
+
+SCENES (each line is one beat):
+@SCENES@
+
+Return JSON: {"issues": [{"beats": [2, 3], "kind": "wardrobe", "problem": "...", "fix": "..."}]}. Use {"issues": []} when all is well."""
+
+
+def continuity_check(llm, proj, notify=None, cancelled=None, per_call=4):
+    """Read the written scenes like a script supervisor. Returns a list of {beats, kind, problem, fix}."""
+    beats = proj["beats"]
+    groups = staging.scenes(beats)
+    issues = []
+    for k in range(0, len(groups), per_call):
+        if cancelled and cancelled():
+            raise RuntimeError("Cancelled")
+        chunk = groups[k:k + per_call]
+        if notify:
+            notify(f"Checking continuity, scenes {k + 1}-{k + len(chunk)} of {len(groups)}")
+        blocks = []
+        for gi, g in enumerate(chunk, k + 1):
+            lines = [f"Scene {gi}: {beats[g[0]].get('location', '')}"]
+            for i in g:
+                b = beats[i]
+                lines.append("  " + json.dumps({"beat": i + 1, "people": [staging.shown(c) for c in b.get("characters", [])],
+                                                "ages": b.get("ages", {}), "wardrobe": (b.get("wardrobe") or "")[:260],
+                                                "happens": (b.get("action") or b.get("summary") or "")[:360],
+                                                "dialogue": (b.get("dialogue") or "")[:240],
+                                                "staging": staging.text(proj, b)[:240] if b.get("blocking") else "",
+                                                "sound": (b.get("sound") or "")[:120]}, ensure_ascii=False))
+            blocks.append("\n".join(lines))
+        user = fill(CONTINUITY, TITLE=proj.get("title") or proj["name"],
+                    STYLE=proj.get("style_bible") or proj.get("style_pref") or "natural", SCENES="\n\n".join(blocks))
+        text = chat(llm, SYSTEM, user, notify=notify, cancelled=cancelled)
+        try:
+            d = parse_json(text)
+        except Exception:  # noqa: one retry with the strict reminder
+            d = parse_json(chat(llm, SYSTEM, user + "\n\nIMPORTANT: reply with ONE complete, valid JSON object only.",
+                                notify=notify, cancelled=cancelled))
+        for x in d.get("issues") or []:
+            try:
+                nums = sorted({int(n) for n in x.get("beats", []) if 1 <= int(n) <= len(beats)})
+            except (TypeError, ValueError):
+                continue
+            if nums and str(x.get("problem", "")).strip():
+                issues.append({"beats": nums, "ids": [beats[n - 1]["id"] for n in nums],
+                               "kind": str(x.get("kind", "other"))[:20].lower(),
+                               "problem": str(x["problem"]).strip()[:300], "fix": str(x.get("fix", "")).strip()[:300]})
+    return issues
+
+
+BRIDGE = """You are the script supervisor and editor of the film "@TITLE@". A continuity problem was found in the cut:
+
+PROBLEM: @PROBLEM@
+SUGGESTED FIX: @FIX@
+
+Plan ONE short new shot to insert between the BEFORE shot and the AFTER shot, so that the cut makes sense and the problem is gone.
+
+BEFORE (the shot it follows): @BEFORE@
+AFTER (the shot that comes next): @AFTER@
+OUTFITS (letters you may use per person): @OUTFITS@
+
+RULES:
+- The new shot is a short visual bridge of 3 to 6 seconds. Do not change the story: no new plot, no new events that change the
+  ending. Show only what the fix needs (a person walking into a room, a door, a glance, a cutaway to an object).
+- Use only people who appear in BEFORE or AFTER. Say in "outfits" which outfit letter each person wears IN THIS SHOT (the one
+  that makes the cut work). Leave "outfits" empty if there is no outfit list.
+- Usually no dialogue. "location" is where this shot happens (the same place as BEFORE unless the fix needs another).
+- Write in English. "summary" is one or two plain sentences of what we SEE.
+
+Return JSON: {"shot": {"title": "...", "summary": "...", "characters": ["Name"], "outfits": {"Name": "A"}, "location": "..."}}"""
+
+
+def _bridge_line(b):
+    return json.dumps({"title": b.get("title", ""), "place": b.get("location", ""),
+                       "people": [staging.shown(c) for c in b.get("characters", [])], "outfits": b.get("outfits") or {},
+                       "wardrobe": (b.get("wardrobe") or "")[:240], "happens": (b.get("action") or b.get("summary") or "")[:340],
+                       "dialogue": (b.get("dialogue") or "")[:160]}, ensure_ascii=False)
+
+
+def bridge_plan(llm, proj, after_index, issue, notify=None, cancelled=None):
+    """Plan ONE short shot to insert after beat `after_index` (0-based) to fix a continuity issue. Returns the writer's dict."""
+    beats = proj["beats"]
+    before = beats[after_index]
+    after = beats[after_index + 1] if after_index + 1 < len(beats) else before
+    outfits = "; ".join(f"{who}: " + ", ".join(f"{k} = {v}" for k, v in outs.items())
+                        for who, outs in (proj.get("costumes") or {}).items()) or "(no outfit list)"
+    user = fill(BRIDGE, TITLE=proj.get("title") or proj["name"], PROBLEM=issue.get("problem", ""), FIX=issue.get("fix", "") or "(none)",
+                BEFORE=_bridge_line(before), AFTER=_bridge_line(after), OUTFITS=outfits)
+    d = chat_json(llm, SYSTEM, user, "shot", notify, cancelled)
+    shot = d["shot"]
+    if not isinstance(shot, dict) or not str(shot.get("summary", "")).strip():
+        raise RuntimeError("The writer did not plan a usable shot. Try again.")
+    return shot
+
+
 def staging_all(llm, proj, notify=None, cancelled=None, per_call=5):
     """Plan every scene in chunks and return the combined plan. Sets decided in earlier chunks are reused in later ones."""
     groups = staging.scenes(proj["beats"])

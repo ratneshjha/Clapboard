@@ -25,6 +25,8 @@ import requests
 from flask import Flask, jsonify, request, send_from_directory
 
 import h3
+import subtitles
+import risk
 import ideogram
 import ph3img
 import writer
@@ -63,7 +65,7 @@ DEFAULT_CONFIG = {
         "chain_headshots": False,
     },
     "mappings": {s: {} for s in SLOTS},
-    "minimax": {"skip_loras": [], "show_frame_to_prompt": True, "width": 0, "height": 0},
+    "minimax": {"skip_loras": [], "show_frame_to_prompt": True, "width": 0, "height": 0, "draft_width": 1344, "draft_height": 768, "timeline": True},
 }
 
 app = Flask(__name__, static_folder=str(BASE / "static"), static_url_path="/static")
@@ -188,9 +190,19 @@ def load_project(pid):
             b["link"] = "continue" if b.get("chain_prev") and b is not proj["beats"][0] else "new_shot"
         for k, v in blank_beat(id=b.get("id")).items():
             b.setdefault(k, v)
+    fixed = False
+    for r in proj.get("refs", []):  # a voice saved by another build as {"file", "seconds", "text"}: this build keeps the file name
+        v = r.get("voice")
+        if isinstance(v, dict):
+            r["voice_seconds"] = v.get("seconds") or r.get("voice_seconds") or 0
+            r["voice"] = str(v.get("file") or "")
+            fixed = True
     if proj.get("schema") != 4:
         upgrade_project(proj)
         save_project(proj)
+    elif fixed:
+        save_project(proj)
+    risk.stamp(proj)
     return proj
 
 
@@ -242,6 +254,7 @@ def upgrade_project(proj):
 
 def save_project(proj):
     proj["updated"] = now()
+    risk.stamp(proj)
     f = pdir(proj["id"]) / "project.json"
     tmp = f.with_suffix(".tmp")
     tmp.write_text(json.dumps(proj, indent=2, ensure_ascii=False), "utf-8")
@@ -271,7 +284,7 @@ def new_project(name):
         "language": c["language"],
         "style_pref": "", "auto_length": True,
         "title": "", "logline": "", "style_bible": "",
-        "characters": [], "locations": [], "refs": [], "beats": [], "costumes": {}, "sets": {}, "use_costumes": True, "schema": 4,
+        "characters": [], "locations": [], "refs": [], "beats": [], "costumes": {}, "sets": {}, "use_costumes": True, "avoid": "", "start_from_stills": False, "schema": 4,
     }
     pdir(pid).mkdir(parents=True, exist_ok=True)
     save_project(proj)
@@ -291,7 +304,7 @@ def blank_beat(**kw):
          "refs": [], "images": [], "selected_image": None, "videos": [], "selected_video": None,
          "link": "new_shot", "wardrobe": "", "scene_card": {}, "action": "", "camera": "", "sound": "",
          "approved": False, "review_note": "", "prompt_override": "", "use_still": False, "ages": {}, "refs_manual": False, "legacy_prompt": "",
-         "still_follow": True, "outfits": {}, "blocking": {}, "shot_size": "", "angle": "", "move": "", "shot_type": "", "seconds": "", "still_ok": False}
+         "still_follow": True, "outfits": {}, "blocking": {}, "shot_size": "", "angle": "", "move": "", "shot_type": "", "seconds": "", "still_ok": False, "shot_locked": False, "shot_why": "", "camera_hand": False, "key_scene": False, "risk": {}}
     b.update(kw)
     return b
 
@@ -996,6 +1009,33 @@ def job_costumes(pid, redo):
     return run
 
 
+def job_director(pid, redo=True):
+    """Second step: after the scenes are written, the writer reads them and picks the camera for each shot.
+    redo=False only decides shots that have no director's note yet. Shots set by hand are skipped."""
+    def run(job):
+        llm = cfg()["llm"]
+        proj = load_project(pid)
+        todo = [i for i, b in enumerate(proj["beats"])
+                if not b.get("shot_locked") and (redo or not b.get("shot_why")) and (b.get("action") or b.get("summary"))]
+        if not proj["beats"]:
+            raise RuntimeError("Plan the storyboard first. The director reads the written scenes.")
+        if not todo:
+            job["message"] = "Nothing for the director to decide (every shot is set by hand or already decided)."
+            return
+        step = 6
+        for k in range(0, len(todo), step):
+            if job["cancel"]:
+                raise Cancelled()
+            part = todo[k:k + step]
+            job["progress"] = k / len(todo)
+            job["message"] = f"The director is choosing the camera for scenes {part[0] + 1}-{part[-1] + 1} of {len(proj['beats'])}"
+            proj = load_project(pid)  # earlier groups are saved, so the next one sees them as neighbours
+            got = writer.director_pass(llm, proj, part, _notify(job), lambda: job["cancel"])
+            update_project(pid, lambda p, got=got: staging.apply_director(p, got))
+        job["message"] = "Cameras chosen. Press 'Rewrite image prompts' so the pictures use them."
+    return run
+
+
 def job_plan(pid):
     def run(job):
         proj = load_project(pid)
@@ -1066,6 +1106,13 @@ def job_plan(pid):
         except Exception:  # noqa: the film can still be written without a staging plan
             pass
         write_scripts(job, pid, [b["id"] for b in beats])
+        if load_project(pid).get("auto_director", True) is not False:
+            try:  # second look: now the scenes are written, the camera is chosen from them
+                job_director(pid, redo=False)(job)
+            except Cancelled:
+                raise
+            except Exception as e:  # noqa: the film is already written; the director pass can be run by hand
+                job["message"] = f"Scenes written. The director pass did not finish ({e}); run it from Tools."
     return run
 
 
@@ -1425,27 +1472,39 @@ def h3_plan(proj, i):
         if sum(h3.same_person(r["name"], x["name"]) and r["name"].lower() == x["name"].lower() for x in people) > 1:
             raise RuntimeError(f"Two photos of {r['name']} are ticked in this scene. Keep only one.")
     files = h3.member_files(members)
-    continued = beat.get("link") == "continue" and i > 0 and not h3.age_changed(proj, proj["beats"][i - 1], beat)
-    prev_video = proj["beats"][i - 1].get("selected_video") if continued else None
+    prev = proj["beats"][i - 1] if i > 0 else None
+    aged = bool(prev) and h3.age_changed(proj, prev, beat)
+    from_still = bool(proj.get("start_from_stills") and beat.get("selected_image") and beat.get("still_ok"))
+    continued = beat.get("link") == "continue" and bool(prev) and not aged and not from_still
+    matched = beat.get("link") == "match" and bool(prev) and not aged
+    prev_video = prev.get("selected_video") if continued else None
+    guide_video = prev.get("selected_video") if matched else None
     still = None
-    if not continued and beat.get("use_still") and beat.get("selected_image"):
+    if not continued and (beat.get("use_still") or from_still) and beat.get("selected_image"):
         still = beat["selected_image"]
     if not files and not continued and not still:
         raise RuntimeError("Open the scene and click the characters (or place) that should be in it.")
     show = cfg()["minimax"].get("show_frame_to_prompt", True)
     frame_pic = len(files) + 1 if (continued or still) and show else None
-    if len(files) + bool(frame_pic) > 9:
+    match_pic = len(files) + (1 if frame_pic else 0) + 1 if matched else None
+    if len(files) + bool(frame_pic) + bool(match_pic) > 9:
         raise RuntimeError("MiniMax takes at most 9 pictures. Untick some references in this scene.")
-    prompt = (beat.get("prompt_override") or "").strip() or \
-        h3.compose_prompt(proj, beat, members, bool(continued or still), frame_pic)
+    override = (beat.get("prompt_override") or "").strip()
+    refs_dir = media_dir(proj["id"], "refs")
+    voices = [] if override else h3.scene_voices(proj, beat, members, exists=lambda fn: (refs_dir / fn).exists())
+    prompt = override or h3.compose_prompt(proj, beat, members, bool(continued or still), frame_pic, voices,
+                                            timeline=bool(cfg()["minimax"].get("timeline", True)), match_picture=match_pic)
     missing = [n for n in beat.get("characters", [])
                if not any(h3.same_person(str(n), r["name"]) for r in people)]
     warning = f"No photo is ticked for: {', '.join(map(str, missing))}." if missing else ""
     return {"files": files, "child": h3.has_child(beat, people, prompt), "continued": continued,
-            "prev_video": prev_video, "still": still, "frame_pic": frame_pic, "prompt": prompt, "warning": warning}
+            "prev_video": prev_video, "still": still, "frame_pic": frame_pic, "prompt": prompt, "warning": warning,
+            "voices": voices, "matched": matched, "guide_video": guide_video, "match_pic": match_pic}
 
 
-def job_minimax(pid, bid, seconds):
+def job_minimax(pid, bid, seconds, draft=False, make_final=False, test=False):
+    """draft: small and quick, to check the shot. make_final: re-render the selected draft at full size with the same seed.
+    test: render this scene on its own (from references) even if it normally continues the previous clip."""
     def run(job):
         proj = load_project(pid)
         i = next((k for k, b in enumerate(proj["beats"]) if b["id"] == bid), None)
@@ -1454,6 +1513,13 @@ def job_minimax(pid, bid, seconds):
         beat = proj["beats"][i]
         if not beat.get("approved"):
             raise RuntimeError(f"Scene {i + 1} isn't approved yet. Check the dialogue, then tick Approved.")
+        seed = None
+        if make_final:
+            rec = next((v for v in beat["videos"] if v["file"] == beat.get("selected_video")), None)
+            seed = (rec or {}).get("seed")
+        if test:
+            proj = copy.deepcopy(proj)
+            proj["beats"][i]["link"] = "new_shot"
         plan = h3_plan(proj, i)
         refs = []
         job["message"] = "Uploading references"
@@ -1476,14 +1542,29 @@ def job_minimax(pid, bid, seconds):
             first = upload_file(media_dir(pid, "images") / plan["still"])
         if first and plan["frame_pic"]:
             refs.append(first)
+        if plan["matched"]:
+            if not plan["guide_video"]:
+                raise RuntimeError(f"Render scene {i} first - scene {i + 1} uses its last frame as a guide.")
+            src = media_dir(pid, "videos") / plan["guide_video"]
+            if not src.exists():
+                raise RuntimeError("The previous clip file is missing.")
+            job["message"] = f"Taking the last frame of scene {i} as a guide"
+            refs.append(upload_file(h3.last_frame(src, media_dir(pid, "frames") / f"{bid}_guide.png")))
         wf, _ = h3_workflow()
         mm = cfg()["minimax"]
-        graph = h3.build(wf, plan["prompt"], refs, seconds, first_frame=first, skip_loras=mm.get("skip_loras", []),
-                         prefix=f"local-director/{pid}/scene{i + 1:02d}", width=mm.get("width") or None,
-                         height=mm.get("height") or None, child_scene=plan["child"])
+        audio = []
+        for v in plan["voices"]:
+            job["message"] = "Uploading voice samples"
+            audio.append(upload_file(media_dir(pid, "refs") / v["file"]))
+        width = (mm.get("draft_width") or 1344) if draft else (mm.get("width") or None)
+        height = (mm.get("draft_height") or 768) if draft else (mm.get("height") or None)
+        seed = seed if seed is not None else random.randint(0, 2 ** 53)
+        graph = h3.build(wf, plan["prompt"], refs, seconds, first_frame=first, ref_audios=audio, skip_loras=mm.get("skip_loras", []),
+                         prefix=f"local-director/{pid}/scene{i + 1:02d}", width=width, height=height, seed=seed,
+                         child_scene=plan["child"])
         job["message"] = "Freeing the GPU"
         writer.unload_ollama(cfg()["llm"])
-        job["message"] = f"Rendering scene {i + 1}"
+        job["message"] = f"Rendering scene {i + 1}" + (" (draft)" if draft else " (final)" if make_final else "")
         outs = comfy_run(graph, job)
         data, ext = fetch_output(outs, "video")
         name = f"{bid}_minimax_{int(time.time() * 1000)}{ext}"
@@ -1494,27 +1575,34 @@ def job_minimax(pid, bid, seconds):
         def add(p):
             b = find_beat(p, bid)
             b["videos"].append({"file": name, "backend": "minimax", "seconds": seconds, "created": now(),
-                                "continued_from": plan["prev_video"], "pinned": bool(first),
-                                "prompt": plan["prompt"]})
+                                "voices": [v["name"] for v in plan["voices"]],
+                                "continued_from": plan["prev_video"], "matched_from": plan["guide_video"], "pinned": bool(first),
+                                "prompt": plan["prompt"], "draft": bool(draft), "seed": seed, "test": bool(test),
+                                "size": [width, height] if width and height else None})
             b["selected_video"] = name
         update_project(pid, add)
     return run
 
 
-def job_join(pid):
+def job_join(pid, drafts=False):
     def run(job):
         proj = load_project(pid)
         clips, prev = [], None
+        rough = []
         for i, b in enumerate(proj["beats"]):
             fn = b.get("selected_video")
             if not fn or not (media_dir(pid, "videos") / fn).exists():
                 raise RuntimeError(f"Scene {i + 1} has no video yet.")
             rec = next((v for v in b["videos"] if v["file"] == fn), {})
             drop = bool(prev and rec.get("continued_from") == prev)
+            if rec.get("draft"):
+                rough.append(i + 1)
             clips.append((media_dir(pid, "videos") / fn, drop))
             prev = fn
         if not clips:
             raise RuntimeError("There are no scenes to join.")
+        if rough and not drafts:
+            raise RuntimeError(f"Scenes {', '.join(map(str, rough))} are still drafts. Click 'Final render' first, or join anyway to see a rough cut.")
         job["message"] = f"Joining {len(clips)} clips"
         out = pdir(pid) / "film"
         out.mkdir(exist_ok=True)
@@ -1523,6 +1611,132 @@ def job_join(pid):
         def done(p):
             p["film"] = {"file": "film.mp4", "created": now(), "clips": len(clips)}
         update_project(pid, done)
+    return run
+
+
+def job_subtitles(pid, language=""):
+    """Write film.srt (the film's own language) and, when asked, a translated .srt; add them to film.mp4 as soft subtitles."""
+    def run(job):
+        proj = load_project(pid)
+        clips, t, prev = [], 0.0, None
+        for i, b in enumerate(proj["beats"]):
+            fn = b.get("selected_video")
+            path = media_dir(pid, "videos") / fn if fn else None
+            if not path or not path.exists():
+                raise RuntimeError(f"Scene {i + 1} has no video yet. Subtitles are timed from the finished clips.")
+            rec = next((v for v in b["videos"] if v["file"] == fn), {})
+            skip = 1 / h3.FPS if prev and rec.get("continued_from") == prev else 0  # the join drops that frame
+            length = max(0.1, h3.probe(path)["seconds"] - skip)
+            clips.append((t, length))
+            t += length
+            prev = fn
+        items = subtitles.cues(proj, clips)
+        if not items:
+            raise RuntimeError("No scene has dialogue, so there is nothing to subtitle.")
+        out = pdir(pid) / "film"
+        out.mkdir(exist_ok=True)
+        own = proj.get("language") or "Hindi"
+        files = [{"file": "film.srt", "language": own}]
+        (out / "film.srt").write_text(subtitles.to_srt(items), "utf-8")
+        lang = (language or "").strip()
+        if lang and lang.lower() != own.lower():
+            texts = writer.translate_lines(cfg()["llm"], proj, [x[2] for x in items], lang, _notify(job), lambda: job["cancel"])
+            name = f"film.{subtitles.code(lang)}.srt"
+            (out / name).write_text(subtitles.to_srt([(a, b, s) for (a, b, _), s in zip(items, texts)]), "utf-8")
+            files.append({"file": name, "language": lang})
+        note = ""
+        if (out / "film.mp4").exists():
+            job["message"] = "Adding the subtitles to the film"
+            try:
+                subtitles.mux(out / "film.mp4", [(out / f["file"], subtitles.code(f["language"])) for f in files],
+                              out / "film_subtitled.mp4")
+                files.append({"file": "film_subtitled.mp4", "language": ""})
+            except RuntimeError as e:  # the .srt files are still good
+                note = f" (could not add them to the video: {e})"
+        else:
+            note = " Press Join film, then make subtitles again to get a video with the subtitles inside."
+
+        def done(p):
+            p["subtitles"] = {"created": now(), "files": files, "cues": len(items)}
+        update_project(pid, done)
+        job["message"] = f"{len(items)} subtitle lines written.{note}"
+    return run
+
+
+def job_continuity(pid):
+    def run(job):
+        proj = load_project(pid)
+        if not any(b.get("action") or b.get("summary") for b in proj["beats"]):
+            raise RuntimeError("Plan and write the storyboard first. The check reads the written scenes.")
+        issues = writer.continuity_check(cfg()["llm"], proj, _notify(job), lambda: job["cancel"])
+
+        def done(p):
+            p["continuity"] = {"created": now(), "issues": issues}  # each issue keeps the ids of its beats, so numbers can shift
+        update_project(pid, done)
+        job["message"] = f"{len(issues)} continuity note(s)." if issues else "No continuity problems found."
+    return run
+
+
+def issue_position(proj, issue):
+    """0-based beat numbers of a continuity issue, by id (numbers shift when shots are added)."""
+    pos = {b["id"]: i for i, b in enumerate(proj["beats"])}
+    ids = [pos[i] for i in issue.get("ids") or [] if i in pos]
+    return sorted(ids) if ids else sorted(n - 1 for n in issue.get("beats", []) if 1 <= n <= len(proj["beats"]))
+
+
+def job_bridge(pid, idx):
+    """Plan one short shot that fixes a continuity note, insert it, and write it as a normal new scene (unapproved)."""
+    def run(job):
+        llm = cfg()["llm"]
+        proj = load_project(pid)
+        issues = (proj.get("continuity") or {}).get("issues") or []
+        if not 0 <= idx < len(issues):
+            raise RuntimeError("That note no longer exists. Run Check continuity again.")
+        issue = issues[idx]
+        if issue.get("fixed_by"):
+            raise RuntimeError("A shot was already added for this note.")
+        nums = issue_position(proj, issue)
+        if not nums:
+            raise RuntimeError("The scenes in this note were deleted. Run Check continuity again.")
+        at = nums[-2] if len(nums) > 1 else nums[0]  # the shot before the last scene of the note
+        job["message"] = f"The writer is planning a bridging shot after scene {at + 1}..."
+        shot = writer.bridge_plan(llm, proj, at, issue, _notify(job), lambda: job["cancel"])
+        box = {}
+
+        def put(p):
+            k = next((i for i, x in enumerate(p["beats"]) if x["id"] == proj["beats"][at]["id"]), None)
+            if k is None:
+                raise RuntimeError("The scene changed while the writer was planning. Try again.")
+            base = p["beats"][k]
+            nxt = p["beats"][k + 1] if k + 1 < len(p["beats"]) else base
+            known = {writer.base_name(c): c for src in (base, nxt) for c in src.get("characters", [])}
+            chars = []
+            for c in shot.get("characters") or []:
+                hit = known.get(writer.base_name(c))
+                if hit and hit not in chars:
+                    chars.append(hit)
+            chars = chars or list(base.get("characters", []))
+            outfits = writer.clean_outfits(p.get("costumes"), shot.get("outfits")) if p.get("costumes") else {}
+            for c in chars:  # people with no outfit named in the plan keep the outfit of the shot before
+                for who, letter in (base.get("outfits") or {}).items():
+                    if writer.base_name(who) == writer.base_name(c) and not any(writer.base_name(w) == writer.base_name(c) for w in outfits):
+                        outfits[who] = letter
+            nb = blank_beat(
+                title=str(shot.get("title") or "Bridging shot")[:80], summary=str(shot["summary"]).strip()[:400], characters=chars,
+                ages={c: v for c, v in {**nxt.get("ages", {}), **base.get("ages", {})}.items() if c in chars},
+                location=str(shot.get("location") or base.get("location", ""))[:120],
+                outfits=outfits, wardrobe=writer.compose_wardrobe(p.get("costumes"), outfits) if outfits else base.get("wardrobe", ""),
+                blocking={c: v for c, v in copy.deepcopy(base.get("blocking") or {}).items() if c in chars},
+                scene_card=dict(base.get("scene_card", {})), link="new_shot", seconds=5 if int(p["clip_seconds"]) > 5 else "")
+            p["beats"].insert(k + 1, nb)
+            assign_refs(p)
+            box["id"] = nb["id"]
+            iss = (p.get("continuity") or {}).get("issues") or []
+            if 0 <= idx < len(iss):
+                iss[idx]["fixed_by"] = nb["id"]
+        update_project(pid, put)
+        write_scripts(job, pid, [box["id"]], enforce=False)
+        job["message"] = "Shot added. Read it, then tick Approved. Nothing is rendered until you do."
     return run
 
 
@@ -1620,6 +1834,9 @@ def api_config():
                 c["film"]["image_model"] = "qwen"
             for k in ("width", "height"):
                 c["minimax"][k] = int(c["minimax"].get(k) or 0) // 32 * 32
+            for k, dflt in (("draft_width", 1344), ("draft_height", 768)):
+                c["minimax"][k] = (int(c["minimax"].get(k) or 0) // 32 * 32) or dflt
+            c["minimax"]["timeline"] = bool(c["minimax"].get("timeline", True))
             save_cfg(c)
     return jsonify(public_cfg())
 
@@ -1692,7 +1909,7 @@ def api_projects():
 
 
 PROJECT_FIELDS = {"name", "theme", "notes", "duration_sec", "clip_seconds", "language", "style_pref", "auto_length", "score", "title",
-                  "logline", "style_bible", "characters", "locations", "use_costumes"}
+                  "logline", "style_bible", "characters", "locations", "use_costumes", "auto_director", "avoid", "start_from_stills"}
 
 
 @app.route("/api/projects/<pid>", methods=["GET", "PATCH", "DELETE"])
@@ -1760,25 +1977,75 @@ def api_h3_prompt(pid, bid):
                     "continued": plan["continued"]})
 
 
+def _busy_scenes(pid):
+    return {j["bid"] for j in list(JOBS.values())
+            if j["pid"] == pid and j["kind"] == "video" and j["status"] in ("queued", "running")}
+
+
 @app.route("/api/projects/<pid>/render-remaining", methods=["POST"])
 def api_render_remaining(pid):
+    draft = bool((request.get_json(silent=True) or {}).get("draft"))
     proj = load_project(pid)
     todo = [(i, b) for i, b in enumerate(proj["beats"]) if not any(v["backend"] == "minimax" for v in b["videos"])]
     waiting = [i + 1 for i, b in todo if not b.get("approved")]
     if waiting:
         raise ApiError(f"Approve these scenes first: {', '.join(map(str, waiting))}")
-    busy = {j["bid"] for j in list(JOBS.values())
-            if j["pid"] == pid and j["kind"] == "video" and j["status"] in ("queued", "running")}
-    jobs = [job_public(submit("comfy", "video", f"Scene {i + 1} (MiniMax)",
-                              job_minimax(pid, b["id"], writer.beat_seconds(proj, b)), pid, b["id"]))
+    busy = _busy_scenes(pid)
+    jobs = [job_public(submit("comfy", "video", f"Scene {i + 1} (MiniMax{' draft' if draft else ''})",
+                              job_minimax(pid, b["id"], writer.beat_seconds(proj, b), draft=draft), pid, b["id"]))
             for i, b in todo if b["id"] not in busy]
     return jsonify(jobs)
+
+
+@app.route("/api/projects/<pid>/render-finals", methods=["POST"])
+def api_render_finals(pid):
+    """Re-render every scene whose chosen clip is a draft at full size, in story order, with the draft's seed."""
+    proj = load_project(pid)
+    todo = []
+    for i, b in enumerate(proj["beats"]):
+        rec = next((v for v in b["videos"] if v["file"] == b.get("selected_video")), None)
+        if rec and rec.get("backend") == "minimax" and rec.get("draft"):
+            todo.append((i, b))
+    if not todo:
+        raise ApiError("No scene has a draft clip selected.")
+    waiting = [i + 1 for i, b in todo if not b.get("approved")]
+    if waiting:
+        raise ApiError(f"Approve these scenes first: {', '.join(map(str, waiting))}")
+    busy = _busy_scenes(pid)
+    jobs = [job_public(submit("comfy", "video", f"Scene {i + 1} (MiniMax final)",
+                              job_minimax(pid, b["id"], writer.beat_seconds(proj, b), make_final=True), pid, b["id"]))
+            for i, b in todo if b["id"] not in busy]
+    return jsonify(jobs)
+
+
+@app.route("/api/projects/<pid>/test-risky", methods=["POST"])
+def api_test_risky(pid):
+    """Draft the scenes most likely to go wrong first, each on its own from references."""
+    count = max(1, min(12, int((request.get_json(silent=True) or {}).get("count") or 5)))
+    proj = load_project(pid)
+    ranked = sorted((b for b in proj["beats"] if b["risk"]["score"] >= 2 and not any(v["backend"] == "minimax" for v in b["videos"])),
+                    key=lambda b: -b["risk"]["score"])
+    if not ranked:
+        raise ApiError("No risky scene is left without a clip. Nothing to test.")
+    unapproved = [proj["beats"].index(b) + 1 for b in ranked[:count] if not b.get("approved")]
+    if unapproved:
+        raise ApiError(f"Approve these risky scenes first: {', '.join(map(str, unapproved))}")
+    busy = _busy_scenes(pid)
+    jobs = []
+    for b in ranked[:count]:
+        if b["id"] in busy:
+            continue
+        n = proj["beats"].index(b) + 1
+        jobs.append(job_public(submit("comfy", "video", f"Scene {n} (MiniMax draft test)",
+                                      job_minimax(pid, b["id"], writer.beat_seconds(proj, b), draft=True, test=True), pid, b["id"])))
+    return jsonify({"jobs": jobs, "scenes": [proj["beats"].index(b) + 1 for b in ranked[:count]]})
 
 
 @app.route("/api/projects/<pid>/join", methods=["POST"])
 def api_join(pid):
     load_project(pid)
-    return jsonify(job_public(submit("comfy", "join", "Join film", job_join(pid), pid)))
+    drafts = bool((request.get_json(silent=True) or {}).get("drafts"))
+    return jsonify(job_public(submit("comfy", "join", "Join film (rough cut)" if drafts else "Join film", job_join(pid, drafts), pid)))
 
 
 def _tc(frames, fps=h3.FPS):
@@ -1892,6 +2159,56 @@ def api_staging_plan(pid):
     return jsonify(job_public(submit("llm", "staging", "Positions and shots", job_staging(pid), pid)))
 
 
+@app.route("/api/projects/<pid>/director-pass", methods=["POST"])
+def api_director_pass(pid):
+    load_project(pid)
+    redo = bool((request.get_json(silent=True) or {}).get("redo", True))
+    return jsonify(job_public(submit("llm", "staging", "Director pass", job_director(pid, redo), pid)))
+
+
+@app.route("/api/projects/<pid>/subtitles", methods=["POST"])
+def api_subtitles(pid):
+    load_project(pid)
+    lang = str((request.get_json(silent=True) or {}).get("language", ""))[:30]
+    return jsonify(job_public(submit("llm", "subtitles", "Subtitles", job_subtitles(pid, lang), pid)))
+
+
+@app.route("/api/projects/<pid>/continuity/<int:idx>/add-shot", methods=["POST"])
+def api_continuity_add_shot(pid, idx):
+    """Only runs when the person confirmed it in the page. The writer plans a short bridging shot, then writes it."""
+    proj = load_project(pid)
+    issues = (proj.get("continuity") or {}).get("issues") or []
+    if not 0 <= idx < len(issues):
+        raise ApiError("That note no longer exists. Run Check continuity again.")
+    if issues[idx].get("fixed_by"):
+        raise ApiError("A shot was already added for this note.")
+    return jsonify(job_public(submit("llm", "bridge", "Add a shot to fix a continuity note", job_bridge(pid, idx), pid)))
+
+
+@app.route("/api/projects/<pid>/continuity/<int:idx>/dismiss", methods=["POST"])
+def api_continuity_dismiss(pid, idx):
+    def op(p):
+        iss = (p.get("continuity") or {}).get("issues") or []
+        if 0 <= idx < len(iss):
+            iss[idx]["dismissed"] = True
+    update_project(pid, op)
+    return jsonify(load_project(pid))
+
+
+@app.route("/api/projects/<pid>/continuity", methods=["POST"])
+def api_continuity(pid):
+    load_project(pid)
+    return jsonify(job_public(submit("llm", "continuity", "Continuity check", job_continuity(pid), pid)))
+
+
+@app.route("/film-file/<pid>/<fn>")
+def film_extra(pid, fn):
+    allowed = {f["file"] for f in (load_project(pid).get("subtitles") or {}).get("files", [])}
+    if fn not in allowed:
+        raise ApiError("not found", 404)
+    return send_from_directory(pdir(pid) / "film", fn, as_attachment=True)
+
+
 @app.route("/api/projects/<pid>/sets", methods=["PUT"])
 def api_sets(pid):
     parsed = staging.parse_sets((request.get_json(force=True) or {}).get("text", ""))
@@ -1923,7 +2240,7 @@ def api_plan(pid):
 BEAT_FIELDS = {"title", "summary", "characters", "location", "shot", "image_prompt", "video_prompt",
                "dialogue", "refs", "selected_image", "selected_video", "link", "wardrobe", "scene_card",
                "action", "camera", "sound", "approved", "prompt_override", "use_still", "ages", "still_follow", "outfits",
-               "blocking", "shot_size", "angle", "move", "shot_type", "seconds", "still_ok"}
+               "blocking", "shot_size", "angle", "move", "shot_type", "seconds", "still_ok", "shot_locked", "shot_why", "camera_hand", "key_scene"}
 
 
 @app.route("/api/projects/<pid>/beats", methods=["POST"])
@@ -1974,6 +2291,8 @@ def api_beat(pid, bid):
         b = find_beat(p, bid)
         changed = False
         old_block = copy.deepcopy(b.get("blocking") or {})
+        old_cam_text = b.get("camera")
+        old_cam = {k: b.get(k) for k in ("shot_size", "angle", "shot_type", "move", "seconds")}
         for k, v in body.items():
             if k in BEAT_FIELDS:
                 if k in ("dialogue", "action", "camera", "sound", "link", "wardrobe", "prompt_override") \
@@ -1998,6 +2317,11 @@ def api_beat(pid, bid):
                                 for n, x in b["blocking"].items():
                                     if n in (later.get("blocking") or {}) and later["blocking"][n] == old_block.get(n):
                                         later["blocking"][n] = dict(x)
+                if k == "camera" and "camera_hand" not in body and v != old_cam_text:
+                    b["camera_hand"] = bool(str(v).strip())  # typed by hand: the director keeps it; cleared: it may write it again
+                if k in ("shot_size", "angle", "shot_type", "move", "seconds") and "shot_locked" not in body \
+                        and v != old_cam.get(k):
+                    b["shot_locked"] = True  # set by hand: the director pass leaves it alone
                 if k in ("blocking", "shot_size", "angle", "shot_type"):
                     b["shot"] = staging.shot_text(b) or b.get("shot", "")
                 if k == "outfits":
@@ -2149,7 +2473,8 @@ def api_still_prompt(pid, bid):
 
 @app.route("/api/projects/<pid>/link-all", methods=["POST"])
 def api_link_all(pid):
-    mode = "continue" if (request.get_json(silent=True) or {}).get("mode") == "continue" else "new_shot"
+    asked = (request.get_json(silent=True) or {}).get("mode")
+    mode = asked if asked in ("continue", "match") else "new_shot"
 
     def op(p):
         for i, b in enumerate(p["beats"]):
@@ -2195,8 +2520,10 @@ def api_beat_video(pid, bid):
     seconds = float(body.get("seconds") or writer.beat_seconds(proj, b))
     seconds = int(seconds) if seconds == int(seconds) else seconds
     n = next(k for k, x in enumerate(proj["beats"]) if x["id"] == bid) + 1
-    label = f"Scene {n} ({'LTX' if backend == 'ltx' else 'MiniMax'})"
-    fn = job_video(pid, bid, backend, seconds) if backend == "ltx" else job_minimax(pid, bid, seconds)
+    draft, make_final = bool(body.get("draft")) and backend == "minimax", bool(body.get("make_final")) and backend == "minimax"
+    tag = " draft" if draft else " final" if make_final else ""
+    label = f"Scene {n} ({'LTX' if backend == 'ltx' else 'MiniMax'}{tag})"
+    fn = job_video(pid, bid, backend, seconds) if backend == "ltx" else job_minimax(pid, bid, seconds, draft=draft, make_final=make_final)
     return jsonify(job_public(submit("comfy", "video", label, fn, pid, bid)))
 
 
@@ -2285,6 +2612,49 @@ def api_ref_body_del(pid, rid, fn):
     return jsonify(load_project(pid))
 
 
+@app.route("/api/projects/<pid>/refs/<rid>/voice", methods=["POST"])
+def api_ref_voice_add(pid, rid):
+    """A short voice sample of this person (5 to 15 seconds of clean speech, in the language of the film)."""
+    f = request.files.get("file")
+    ext = Path(f.filename).suffix.lower() if f else ""
+    if not f or ext not in h3.AUDIO_EXT:
+        raise ApiError("Choose a wav, mp3, flac, ogg or m4a voice sample.")
+    fn = f"{rid}_voice{uuid.uuid4().hex[:5]}{ext}"
+    load_project(pid)
+    path = media_dir(pid, "refs") / fn
+    f.save(path)
+    try:
+        secs = h3.audio_seconds(path)
+    except RuntimeError as e:
+        path.unlink(missing_ok=True)
+        raise ApiError(str(e))
+    if secs < 3 or secs > 20:
+        path.unlink(missing_ok=True)
+        raise ApiError(f"The sample is {secs:.0f} seconds. Use 5 to 15 seconds of one person speaking clearly.")
+
+    def op(p):
+        r = next((x for x in p["refs"] if x["id"] == rid), None)
+        if not r or r.get("kind") != "person":
+            path.unlink(missing_ok=True)
+            raise ApiError("Add a voice sample to a person's photo.", 404)
+        if r.get("voice"):
+            (media_dir(pid, "refs") / r["voice"]).unlink(missing_ok=True)
+        r["voice"], r["voice_seconds"] = fn, round(secs, 1)
+    update_project(pid, op)
+    return jsonify(load_project(pid))
+
+
+@app.route("/api/projects/<pid>/refs/<rid>/voice", methods=["DELETE"])
+def api_ref_voice_del(pid, rid):
+    def op(p):
+        r = next((x for x in p["refs"] if x["id"] == rid), None)
+        if r and r.get("voice"):
+            (media_dir(pid, "refs") / r["voice"]).unlink(missing_ok=True)
+            r["voice"], r["voice_seconds"] = "", 0
+    update_project(pid, op)
+    return jsonify(load_project(pid))
+
+
 @app.route("/api/projects/<pid>/refs/<rid>", methods=["DELETE"])
 def api_ref_del(pid, rid):
     def op(p):
@@ -2293,6 +2663,8 @@ def api_ref_del(pid, rid):
             (media_dir(pid, "refs") / r["file"]).unlink(missing_ok=True)
             for b in r.get("bodies") or []:
                 (media_dir(pid, "refs") / b["file"]).unlink(missing_ok=True)
+            if r.get("voice"):
+                (media_dir(pid, "refs") / r["voice"]).unlink(missing_ok=True)
         p["refs"] = [x for x in p["refs"] if x["id"] != rid]
         for b in p["beats"]:
             b["refs"] = [x for x in b["refs"] if x != rid]

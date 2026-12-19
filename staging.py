@@ -189,6 +189,42 @@ def apply_plan(proj, plan, force_sets=False):
         b["shot"] = shot_text(b) or b.get("shot", "")
 
 
+def apply_director(proj, decisions):
+    """Put the director pass's choices on the beats. decisions = {beat_number (1-based): {...}}.
+    A shot the person set by hand (shot_locked) is never changed. Returns how many shots changed."""
+    n_changed = 0
+    for i, b in enumerate(proj["beats"]):
+        d = decisions.get(i + 1)
+        if not isinstance(d, dict) or b.get("shot_locked"):
+            continue
+        size, angle = clean_size(d.get("shot_size")), clean_angle(d.get("angle"))
+        mv, ty = clean_move(d.get("move")), clean_type(d.get("shot_type"))
+        if size:
+            b["shot_size"] = size
+        if angle:
+            b["angle"] = angle
+        if mv:
+            b["move"] = mv
+        if ty:
+            b["shot_type"] = ty
+        try:
+            sec = int(float(d.get("seconds")))
+            b["seconds"] = max(3, min(20, sec))
+        except (TypeError, ValueError):
+            pass  # no length given: the scene keeps what it had
+        cam = " ".join(str(d.get("camera") or "").split())[:200]
+        if cam and not b.get("camera_hand"):
+            b["camera"] = cam  # kept in step with the chosen move, so the video prompt never contradicts itself
+        why = " ".join(str(d.get("why") or "").split())[:240]
+        if why:
+            b["shot_why"] = why
+        if not b.get("angle"):
+            b["angle"] = "eye level"
+        b["shot"] = shot_text(b) or b.get("shot", "")
+        n_changed += 1
+    return n_changed
+
+
 def fix_variety(beats):
     """Establishing shot when a scene opens; never three beats in a row with the same shot size."""
     for group in scenes(beats):
