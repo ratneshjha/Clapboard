@@ -283,7 +283,118 @@ def without_speech(text):
     return re.sub(r"\s{2,}", " ", out).strip()
 
 
-def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, timeline=True, match_picture=None):
+# --------------------------------------------------------------------------- prompt hygiene
+GARMENT = re.compile(r"\b(saree|sari|kurta|kurti|dupatta|lehenga|salwar|shirt|t-shirt|tee|jeans|dress(?:ed)?|gown|jacket|coat|"
+                     r"suit|blazer|sherwani|shawl|scarf|turban|hijab|uniform|blouse|skirt|trousers|pants|sweater|hoodie|veil|"
+                     r"bindi|jewell?ery|wearing|wears|clothes|clothing|costume|outfit|attire|garments?)\b", re.I)
+CUT_SENTENCE = re.compile(r"^\s*(?:(?:smash|hard|jump|quick|match)[- ])?cut(?:s|ting)?\s+(?:to|back to)\b", re.I)
+CUT_CLAUSE = re.compile(r"[,;]?\s*(?:and\s+)?(?:then\s+)?(?:(?:smash|hard|jump|quick|match)[- ])?cut(?:s|ting)?\s+(?:to|back to)\b[^.!?\n]*",
+                        re.I)
+NOW_ASIDE = re.compile(r",\s*now\s+(?:wearing|dressed in)\b[^,.;!?\n]*,", re.I)
+NOW_WEARING = re.compile(r"\bnow\s+(?:wearing|dressed in)\b", re.I)
+
+
+def cast_names(proj):
+    """Every name a style text must not contain: full names and first names of the cast and of the scenes' characters."""
+    names = set()
+    for r in proj.get("refs", []):
+        for n in [r.get("name", "")] + [m[0] for m in split_members(r.get("members"))]:
+            n = re.sub(r"\s*[\(\[].*?[\)\]]", "", str(n)).strip()
+            if n:
+                names.add(n)
+                names.add(n.split()[0])
+    for b in proj.get("beats", []):
+        for n in b.get("characters", []):
+            n = re.sub(r"\s*[\(\[].*?[\)\]]", "", str(n)).strip()
+            if n:
+                names.add(n.split()[0])
+    return {n for n in names if len(n) >= 3}
+
+
+def clean_style(text, names=()):
+    """The film's look is for every clip, so it may not name a character or say what anyone wears: a sentence that does
+    (\"...the red of Maya's saree\") would put that person and that garment into every scene. Such sentences are dropped."""
+    text = " ".join(str(text or "").split())
+    if not text:
+        return ""
+    pat = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)) + r")(?!\w)", re.I) \
+        if names else None
+    keep = []
+    for sent in re.split(r"(?<=[.!?])\s+", text):
+        if GARMENT.search(sent) or (pat and pat.search(sent)):
+            continue
+        keep.append(sent)
+    return " ".join(keep).strip()
+
+
+def proj_style(proj):
+    return clean_style(proj.get("style_bible") or "", cast_names(proj))
+
+
+def single_clip(text):
+    """One clip is one continuous shot: 'Cut to ...' sentences and clauses, and sentences that announce a change of
+    clothes ('now wearing ...'), are taken out."""
+    if not text:
+        return text
+    out = []
+    for sent in re.split(r"(?<=[.!?])\s+", str(text).strip()):
+        if CUT_SENTENCE.match(sent):
+            continue
+        sent = CUT_CLAUSE.sub("", sent)
+        sent = NOW_ASIDE.sub("", sent)
+        if NOW_WEARING.search(sent):
+            continue
+        sent = re.sub(r"\s{2,}", " ", sent).strip(" ,;")
+        if sent and sent.strip(".!?"):
+            out.append(sent if re.search(r"[.!?]$", sent) else sent + ".")
+    return " ".join(out)
+
+
+# --------------------------------------------------------------------------- quality helpers
+FIXES = {  # "What went wrong?": key -> (label, sentence added to this scene's prompt, starts fresh from the references, drops voice samples)
+    "face": ("Face drifted", "Keep every face exactly as in the reference photos: the same facial structure, skin tone and hair in every frame.", True, False),
+    "outfit": ("Wrong outfit", "Each person wears exactly the clothes described and shown in the reference pictures in every frame: nothing is added, removed or changed.", True, False),
+    "positions": ("Positions flipped", "Keep the positions fixed: who stands or sits on which side stays the same in every frame; nobody swaps places and nothing is mirrored.", False, False),
+    "speech": ("Extra speech", "Only the lines given above are spoken, each once, by the person named. No other words, no murmuring, no repeated lines, no speech in any other language; every other mouth stays closed.", False, True),
+}
+
+
+def fix_keys(beat):
+    return [k for k in (beat.get("fixes") or []) if k in FIXES]
+
+
+def short_clip(planned, real):
+    """True when a clip came out clearly shorter than planned (a few frames of rounding do not count)."""
+    try:
+        planned, real = float(planned), float(real)
+    except (TypeError, ValueError):
+        return False
+    return planned > 0 and real < planned * 0.92 - 0.2
+
+
+IMAGE_PROMPT_HINT = re.compile(r'high_level_description|compositional_deconstruction|"?style_description"?\s*:|\bbbox\b', re.I)
+
+
+def looks_like_image_prompt(text):
+    """A scene description that is really an image-model prompt (JSON from the Ideogram writer, or its field names)."""
+    t = str(text or "").strip()
+    return bool(t) and bool(IMAGE_PROMPT_HINT.search(t) or (t.startswith("{") and t.rstrip().endswith("}")))
+
+
+def chain_depth(proj, i, continues, limit=0):
+    """How many clips in a row, directly before scene i, carried straight on from the one before them.
+    Walks forward so that a clip the limit forced to start fresh restarts the count."""
+    n = 0
+    for j in range(1, i):
+        if continues(proj, j):
+            n = 0 if limit and n >= limit else n + 1
+        else:
+            n = 0
+    return n
+
+
+def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, timeline=True, match_picture=None,
+                   end_picture=None):
     """Build the six-section MiniMax H3 full-reference prompt.
 
     members: the ticked references in the order their pictures are connected (<Picture 1>, <Picture 2>...).
@@ -332,6 +443,11 @@ def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, t
         keep.append(f"<Picture {match_picture}> (guide): partially_preserved - the place, the positions of the people, their clothing "
                     f"and the light are retained; the camera angle and the sharpness come from the other pictures.")
 
+    if end_picture:  # the next scene's approved still: this clip is meant to end on it
+        defs.append(f"<Picture {end_picture}> is the final frame of [Shot 1]: the picture the next scene opens on.")
+        keep.append(f"<Picture {end_picture}> ([Shot 1] last frame): fully_preserved - the composition, positions, clothing, "
+                    f"background and lighting of the last moment match it.")
+
     vdefs, vkeep = [], []
     is_legacy = not beat.get("action") and (beat.get("legacy_prompt") or "").strip()
     if voices and not is_legacy:  # each speaker's voice sample goes in as <Audio n>: it gives the voice, the line stays in the text
@@ -351,10 +467,11 @@ def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, t
     if vdefs:
         task += " + audio reference"
     has_speech = bool(parse_dialogue(beat.get("dialogue", "")))
-    clean = (lambda t: without_speech(t)) if has_speech else (lambda t: t)
+    clean = (lambda t: single_clip(without_speech(t))) if has_speech else single_clip
+    plain = lambda t: "" if looks_like_image_prompt(t) else t  # an image prompt must never leak into the video prompt
     head = ["subject_definitions:", *defs, *vdefs, "",
             "summary:",
-            f"[{task}] {tagged(clean(beat.get('summary') or beat.get('title') or 'A single scene')).rstrip('.')}. "
+            f"[{task}] {tagged(clean(plain(beat.get('summary')) or beat.get('title') or 'A single scene')).rstrip('.')}. "
             f"The scene features {present or 'the described setting'}.", "",
             "retention_analysis:", *keep, *vkeep, ""]
 
@@ -395,7 +512,7 @@ def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, t
         cursor = end + SPEECH_GAP
     last_end = max(first_start, cursor - SPEECH_GAP)
 
-    action = tagged(clean(beat.get("action") or beat.get("summary") or "")).strip()
+    action = tagged(clean(plain(beat.get("action")) or plain(beat.get("summary")) or beat.get("title") or "")).strip()
     if not action:
         raise RuntimeError("This scene has no action description yet. Write the script first.")
     opening = f"The shot begins from <Picture {frame_picture}>. " if continued and frame_picture else ""
@@ -407,10 +524,10 @@ def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, t
     if beat.get("location"):
         parts.append(f"Setting: {beat['location'].rstrip('.')}. ")
     if beat.get("wardrobe"):
-        parts.append(f"{tagged(beat['wardrobe']).rstrip('.')}. ")
+        parts.append(f"{tagged(re.sub(r'\\bnow\\s+(?=wearing|dressed)', '', beat['wardrobe'], flags=re.I)).rstrip('.')}. ")
     parts.append((timed_action(action, clip_seconds(proj, beat)) if timeline else action.rstrip(".") + ". "))
     if beat.get("camera"):
-        parts.append(f"{tagged(beat['camera']).rstrip('.')}. ")
+        parts.append(f"{tagged(single_clip(beat['camera'])).rstrip('.')}. ")
     if spoken:
         parts.append(" ".join(spoken) + f" Everyone speaks only {lang}: not a single word of English or any other "
                      f"language is spoken. The words inside the <d> tags are the only speech in this clip, each said once, "
@@ -418,9 +535,14 @@ def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, t
                      f"nobody says anything: no extra words, murmurs, humming or invented dialogue, and lips stay closed.")
     else:
         parts.append("Nobody speaks.")
+    if end_picture:
+        parts.append(f" The shot ends on <Picture {end_picture}>.")
     parts.append(" " + avoid_line(proj, beat))
+    fixes = [FIXES[k][1] for k in fix_keys(beat)]
+    if fixes:
+        parts.append(" Important: " + " ".join(fixes))
 
-    style = (proj.get("style_bible") or proj.get("style_pref") or "Cinematic realism").strip().rstrip(".")
+    style = (proj_style(proj) or clean_style(proj.get("style_pref") or "", cast_names(proj)) or "Cinematic realism").strip().rstrip(".")
     return "\n".join(head + [
         "detailed_description:",
         f"The target video is live-action. {style}.",
@@ -502,7 +624,7 @@ def _prune(wf):
 
 
 def build(wf, prompt, ref_images, seconds, first_frame=None, skip_loras=(), prefix=None,
-          width=None, height=None, seed=None, child_scene=False, ref_audios=()):
+          width=None, height=None, seed=None, child_scene=False, ref_audios=(), last_frame=None):
     """Return a patched copy of the workflow.
 
     ref_images: ComfyUI file names, in <Picture N> order.
@@ -570,6 +692,17 @@ def build(wf, prompt, ref_images, seconds, first_frame=None, skip_loras=(), pref
                         "inputs": {"positive": [ref_id, 0], "latent": [ref_id, 1], "vae": list(ref["vae"]),
                                    "image": [load_id, 0], "frame_idx": 0},
                         "_meta": {"title": "Pin first frame"}}
+
+    if last_frame:  # pin the end of the clip to a known picture (the next scene's approved still)
+        load2 = _free_id(wf, 9102)
+        wf[load2] = {"class_type": "LoadImage", "inputs": {"image": last_frame}, "_meta": {"title": "Next scene's still"}}
+        prev_id = next((g for g in find_nodes(wf, GUIDE_NODE)), ref_id)
+        guide2 = _free_id(wf, 9202)
+        _rewire(wf, [prev_id, 0], [guide2, 0])
+        wf[guide2] = {"class_type": GUIDE_NODE,
+                      "inputs": {"positive": [prev_id, 0], "latent": [ref_id, 1], "vae": list(ref["vae"]),
+                                 "image": [load2, 0], "frame_idx": -1},
+                      "_meta": {"title": "Pin last frame"}}
 
     seed = random.randint(0, 2 ** 53) if seed is None else seed
     for n in wf.values():
@@ -645,25 +778,64 @@ def probe(video):
             "seconds": int(h) * 3600 + int(m) * 60 + float(s), "audio": "Audio:" in r.stderr}
 
 
-def join(clips, out):
-    """clips: list of (path, drop_first_frame). Re-encodes into one MP4 with audio."""
+def join(clips, out, fade=0.0, music=None, music_db=-18.0):
+    """clips: list of (path, drop_first_frame). Re-encodes into one MP4 with audio.
+
+    fade: seconds of dip to black at the joins (each clip fades out and the next fades in; the film keeps its length).
+    music: a sound file laid under the whole film (looped, lowered by music_db, ducked under speech, faded out at the end).
+    """
     infos = [probe(p) for p, _ in clips]
     W, H = infos[0]["width"] // 2 * 2, infos[0]["height"] // 2 * 2
     args, graph, labels = [], [], ""
+    total = 0.0
+    n = len(clips)
     for i, ((path, drop), info) in enumerate(zip(clips, infos)):
         args += ["-i", str(path)]
         skip = 1 / FPS if drop else 0
         dur = max(0.1, info["seconds"] - skip)
+        total += dur
+        f = min(float(fade or 0), dur / 2.5)
+        vf = ""
+        if f > 0.05:
+            if i > 0:
+                vf += f",fade=t=in:st=0:d={f:.3f}"
+            if i < n - 1:
+                vf += f",fade=t=out:st={max(0.0, dur - f):.3f}:d={f:.3f}"
         graph.append(f"[{i}:v:0]fps={FPS},trim=start_frame={1 if drop else 0},setpts=PTS-STARTPTS,"
                      f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,"
-                     f"setsar=1,format=yuv420p[v{i}]")
+                     f"setsar=1,format=yuv420p{vf}[v{i}]")
+        af = ""
+        if f > 0.05:
+            if i > 0:
+                af += f",afade=t=in:st=0:d={f:.3f}"
+            if i < n - 1:
+                af += f",afade=t=out:st={max(0.0, dur - f):.3f}:d={f:.3f}"
         if info["audio"]:
             graph.append(f"[{i}:a:0]aresample=48000,aformat=channel_layouts=stereo,atrim=start={skip:.6f},"
-                         f"asetpts=PTS-STARTPTS,apad,atrim=duration={dur:.6f}[a{i}]")
+                         f"asetpts=PTS-STARTPTS,apad,atrim=duration={dur:.6f}{af}[a{i}]")
         else:
-            graph.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={dur:.6f}[a{i}]")
+            graph.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={dur:.6f}{af}[a{i}]")
         labels += f"[v{i}][a{i}]"
-    graph.append(f"{labels}concat=n={len(clips)}:v=1:a=1[v][a]")
+    if music:
+        args += ["-stream_loop", "-1", "-i", str(music)]
+        graph.append(f"{labels}concat=n={n}:v=1:a=1[v][speech]")
+        graph.append("[speech]asplit=2[sp][key]")
+        graph.append(f"[{n}:a:0]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={total:.3f},"
+                     f"volume={float(music_db):.1f}dB,afade=t=in:d=2,afade=t=out:st={max(0.0, total - 3):.3f}:d=3[bed]")
+        graph.append("[bed][key]sidechaincompress=threshold=0.04:ratio=6:attack=20:release=500[duck]")
+        graph.append("[sp][duck]amix=inputs=2:duration=first:normalize=0[a]")
+    else:
+        graph.append(f"{labels}concat=n={n}:v=1:a=1[v][a]")
     _run([*args, "-filter_complex", ";".join(graph), "-map", "[v]", "-map", "[a]", "-c:v", "libx264",
           "-crf", "16", "-preset", "medium", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)])
+    return out
+
+
+def enhance(src, out, factor=2.0):
+    """Upscale a clip with a Lanczos resize and a light sharpen (plain ffmpeg, not an AI upscaler). Sound is kept."""
+    info = probe(src)
+    w = int(round(info["width"] * factor / 2)) * 2
+    h = int(round(info["height"] * factor / 2)) * 2
+    _run(["-i", str(src), "-vf", f"scale={w}:{h}:flags=lanczos,unsharp=5:5:0.6:5:5:0.0", "-c:v", "libx264", "-crf", "15",
+          "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(out)])
     return out

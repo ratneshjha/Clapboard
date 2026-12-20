@@ -23,6 +23,7 @@ DEFAULT_LLM = {
 }
 
 
+TRUNC_FILE = None  # app.py points this at data/last_cut_off_reply.txt
 DEBUG_FILE = None  # app.py points this at data/last_reply.txt
 
 
@@ -138,10 +139,32 @@ class HttpError(RuntimeError):
         self.status = status
 
 
+def runaway(text):
+    """True when a cut-off reply is mostly blank space or the same text over and over (the model is stuck, not long)."""
+    t = str(text or "")[-600:]
+    if len(t) < 300:
+        return False
+    return sum(ch.isspace() for ch in t) > len(t) * 0.5 or t[-150:] in t[:-150]
+
+
 def _finish(text, finish, thought, name):
     if str(finish).lower() in ("length", "max_tokens"):
-        raise Truncated(f"{name} ran out of room before finishing"
-                        + (" (it spent it on thinking)" if thought and len(text) < 500 else "") + ".")
+        stuck = runaway(text)
+        if stuck:
+            msg = (f"{name} got stuck repeating itself ({len(text):,} characters of it) instead of finishing. "
+                   "A bigger context size will not help. Try again, lower Temperature a little in Setup > Writer, or use another model.")
+        else:
+            msg = (f"{name} ran out of room before finishing ({len(text):,} characters written)"
+                   + (" (it spent it on thinking)" if thought and len(text) < 500 else "") + "."
+                   + (" Raise Context size in Setup > Writer (32768 if your graphics card allows)." if name == "Ollama" else ""))
+        if TRUNC_FILE:
+            try:
+                TRUNC_FILE.write_text(text, "utf-8")
+            except OSError:
+                pass
+        err = Truncated(msg)
+        err.text, err.stuck = text, stuck
+        raise err
     if text and not finish:
         raise RuntimeError(f"{name} stopped in the middle of its reply. Try again.")
     text = strip_think(text)
@@ -194,13 +217,29 @@ def chat(llm, system, user, json_mode=True, notify=None, cancelled=None):
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     if w == "ollama":
         o = llm["ollama"]
+        ctx = int(o["num_ctx"])
+        est = int((len(system) + len(user)) / 2.5) + 300  # tokens the prompt takes (Hindi and other scripts take many)
+        room = ctx - est
+        if room < 1500:
+            raise Truncated(f"Ollama's context size ({ctx:,}) is too small for this request (about {est:,} tokens just to read it). "
+                            f"Raise Context size in Setup > Writer, for example to {max(32768, ctx * 2):,}.")
         body = {"model": o["model"], "messages": msgs, "stream": True, "think": False, "keep_alive": "10m",
-                "options": {"temperature": o["temperature"], "num_ctx": o["num_ctx"], "num_predict": max(12288, min(28672, int(o["num_ctx"]) - 4096)),
+                "options": {"temperature": o["temperature"], "num_ctx": ctx, "num_predict": max(1500, min(28672, room - 256)),
                             "repeat_penalty": 1.05}}
         if json_mode:
             body["format"] = "json"
-        out = _stream(o["url"].rstrip("/") + "/api/chat", body, {}, "Ollama", _ollama_line, 600, notify, cancelled)
-        return _finish(*out, "Ollama")
+        url = o["url"].rstrip("/") + "/api/chat"
+        out = _stream(url, body, {}, "Ollama", _ollama_line, 600, notify, cancelled)
+        try:
+            return _finish(*out, "Ollama")
+        except Truncated as e:
+            if not (json_mode and getattr(e, "stuck", False)):
+                raise
+            if notify:  # forced-JSON mode makes some models loop: ask once more without it, the reply is parsed anyway
+                notify("Ollama got stuck. Asking again without forced JSON...")
+            body.pop("format", None)
+            out = _stream(url, body, {}, "Ollama", _ollama_line, 600, notify, cancelled)
+            return _finish(*out, "Ollama")
     o = llm["openai"]
     url = o["url"].rstrip("/")
     if not url.endswith("/v1"):
@@ -310,6 +349,10 @@ STYLE RULES: choose the look that best suits THIS story (palette, light, lens fe
 If the writer of the story gave a visual style, keep their choices and only expand them. Keep it consistent with calm,
 mostly static camera work: people and setting in focus at natural size; no extreme close-ups, heavy bokeh or exaggerated
 skin texture unless a scene truly needs one. Never put camera moves or "cinematic / epic / stunning" words in the style.
+The style describes the look only. Never name a character in it and never mention clothes, garments or what anyone wears
+(it is added to every clip, so one sentence about "the red of Maya's saree" would put that saree into every scene).
+Every beat is ONE continuous clip: never write "Cut to", "Smash cut" or "now wearing" inside a beat. A change of place,
+time, angle or clothes is a new beat.
 @FIT@
 
 Ages: the story may show a person at different ages (childhood, youth, later). For every beat give "ages" for each
@@ -715,7 +758,16 @@ def outline(llm, proj, notify=None, cancelled=None):
             if notify:
                 notify("Reading the story and finding its beats..." if a == 1 else f"Finding the next beats (after {a - 1})...")
             user = fill(OUTLINE, RUNTIME=runtime, FIT=fit, PART=part, **base)
-            d = chat_json(llm, SYSTEM, user, "beats", notify, cancelled)
+            try:
+                d = chat_json(llm, SYSTEM, user, "beats", notify, cancelled)
+            except Truncated:
+                if size <= 3:
+                    raise
+                size = max(3, size // 2)  # the reply was cut off: ask for fewer beats per call
+                rounds -= 1
+                if notify:
+                    notify(f"The reply was too long. Asking for {size} beats at a time...")
+                continue
             got = _beat_list(d.get("beats", []))
             if a == 1:
                 head = {k: d.get(k, "") for k in ("title", "logline", "style_bible")}
@@ -730,8 +782,15 @@ def outline(llm, proj, notify=None, cancelled=None):
     vals = dict(MIN=round(proj["duration_sec"] / 60, 1), CLIP=clip)
     if total <= size + 3:
         runtime, fit = _runtime(False, N=total, LO=max(2, round(total * 0.8)), HI=max(3, round(total * 1.2)), **vals)
-        d = chat_json(llm, SYSTEM, fill(OUTLINE, RUNTIME=runtime, FIT=fit, PART="", **base), "beats", notify, cancelled)
-        return split_long_speech(llm, d, notify, cancelled)
+        try:
+            d = chat_json(llm, SYSTEM, fill(OUTLINE, RUNTIME=runtime, FIT=fit, PART="", **base), "beats", notify, cancelled)
+            return split_long_speech(llm, d, notify, cancelled)
+        except Truncated:
+            if size <= 3:
+                raise
+            size = max(3, size // 2)  # cut off: plan it in smaller chunks below
+            if notify:
+                notify(f"The reply was too long. Planning {size} beats at a time...")
     head, beats, tries = {}, [], 0
     while len(beats) < total and tries < total:
         if cancelled and cancelled():
@@ -752,7 +811,13 @@ def outline(llm, proj, notify=None, cancelled=None):
                    "Do not wrap the story up yet: it carries on after these beats. ")
                 + ("" if a == 1 else 'Return only {"beats": [...]} with the same fields (no title / logline / style_bible).'))
         runtime, fit = _runtime(False, N=m, LO=m, HI=m, **vals)
-        d = chat_json(llm, SYSTEM, fill(OUTLINE, RUNTIME=runtime, FIT=fit, PART=part, **base), "beats", notify, cancelled)
+        try:
+            d = chat_json(llm, SYSTEM, fill(OUTLINE, RUNTIME=runtime, FIT=fit, PART=part, **base), "beats", notify, cancelled)
+        except Truncated:
+            if size <= 3:
+                raise
+            size = max(3, size // 2)
+            continue
         got = _beat_list(d.get("beats", []))
         if a == 1:
             head = {k: d.get(k, "") for k in ("title", "logline", "style_bible")}

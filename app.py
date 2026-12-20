@@ -27,6 +27,7 @@ from flask import Flask, jsonify, request, send_from_directory
 import h3
 import subtitles
 import risk
+import cloud
 import ideogram
 import ph3img
 import writer
@@ -38,6 +39,7 @@ PROJECTS = DATA / "projects"
 WORKFLOWS = DATA / "workflows"
 CONFIG_PATH = DATA / "config.json"
 writer.DEBUG_FILE = DATA / "last_reply.txt"
+writer.TRUNC_FILE = DATA / "last_cut_off_reply.txt"
 DEFAULT_H3 = BASE / "default_workflows" / "video_minimax.json"
 for _p in (PROJECTS, WORKFLOWS):
     _p.mkdir(parents=True, exist_ok=True)
@@ -65,7 +67,8 @@ DEFAULT_CONFIG = {
         "chain_headshots": False,
     },
     "mappings": {s: {} for s in SLOTS},
-    "minimax": {"skip_loras": [], "show_frame_to_prompt": True, "width": 0, "height": 0, "draft_width": 1344, "draft_height": 768, "timeline": True},
+    "cloud": cloud.DEFAULTS,
+    "minimax": {"skip_loras": [], "show_frame_to_prompt": True, "width": 0, "height": 0, "draft_width": 1344, "draft_height": 768, "timeline": True, "max_chain": 2},
 }
 
 app = Flask(__name__, static_folder=str(BASE / "static"), static_url_path="/static")
@@ -126,7 +129,7 @@ def save_cfg(c):
 
 
 # --------------------------------------------------------------------------- helpers
-class Cancelled(Exception):
+class Cancelled(cloud.Cancelled):
     pass
 
 
@@ -284,7 +287,7 @@ def new_project(name):
         "language": c["language"],
         "style_pref": "", "auto_length": True,
         "title": "", "logline": "", "style_bible": "",
-        "characters": [], "locations": [], "refs": [], "beats": [], "costumes": {}, "sets": {}, "use_costumes": True, "avoid": "", "start_from_stills": False, "schema": 4,
+        "characters": [], "locations": [], "refs": [], "beats": [], "costumes": {}, "sets": {}, "use_costumes": True, "avoid": "", "start_from_stills": False, "pin_next_still": False, "schema": 4,
     }
     pdir(pid).mkdir(parents=True, exist_ok=True)
     save_project(proj)
@@ -304,7 +307,7 @@ def blank_beat(**kw):
          "refs": [], "images": [], "selected_image": None, "videos": [], "selected_video": None,
          "link": "new_shot", "wardrobe": "", "scene_card": {}, "action": "", "camera": "", "sound": "",
          "approved": False, "review_note": "", "prompt_override": "", "use_still": False, "ages": {}, "refs_manual": False, "legacy_prompt": "",
-         "still_follow": True, "outfits": {}, "blocking": {}, "shot_size": "", "angle": "", "move": "", "shot_type": "", "seconds": "", "still_ok": False, "shot_locked": False, "shot_why": "", "camera_hand": False, "key_scene": False, "risk": {}}
+         "still_follow": True, "outfits": {}, "blocking": {}, "shot_size": "", "angle": "", "move": "", "shot_type": "", "seconds": "", "still_ok": False, "shot_locked": False, "shot_why": "", "camera_hand": False, "key_scene": False, "risk": {}, "fixes": []}
     b.update(kw)
     return b
 
@@ -351,6 +354,26 @@ def assign_refs(proj):
             if hit:
                 picked.append(hit["id"])
         b["refs"] = picked
+
+
+# --------------------------------------------------------------------------- cloud spending
+CLOUD_PENDING = [0.0]  # dollars of renders that are running now and not yet counted in "spent"
+
+
+def cloud_reserve(cost):
+    """Stop a render that would pass the spending cap; otherwise count it as running."""
+    with LOCK:
+        cloud.check_budget(cfg().get("cloud"), cost, CLOUD_PENDING[0])
+        CLOUD_PENDING[0] += cost
+
+
+def cloud_settle(cost, paid):
+    with LOCK:
+        CLOUD_PENDING[0] = max(0.0, CLOUD_PENDING[0] - cost)
+        if paid:
+            c = cfg()
+            c["cloud"]["spent"] = round(float(c["cloud"].get("spent") or 0) + cost, 4)
+            save_cfg(c)
 
 
 # --------------------------------------------------------------------------- jobs
@@ -1083,7 +1106,7 @@ def job_plan(pid):
         def apply_outline(p):
             p["title"] = str(d.get("title", p["name"]))
             p["logline"] = str(d.get("logline", ""))
-            p["style_bible"] = str(d.get("style_bible", ""))
+            p["style_bible"] = h3.clean_style(str(d.get("style_bible", "")), h3.cast_names(p)) or str(d.get("style_bible", ""))
             p["characters"] = list({r["name"]: {"name": r["name"], "description": r.get("look", "")}
                                     for r in p["refs"] if r.get("kind") not in ("place", "group")}.values())
             p["locations"] = []
@@ -1300,7 +1323,14 @@ def still_inputs(proj, beat):
     return [path] + [x[0] for x in use], [None] + [x[1] for x in use], True
 
 
+def cloud_on(kind):
+    """kind: 'video' or 'stills'. True when that job goes to the cloud provider instead of ComfyUI."""
+    return bool(cfg().get("cloud", {}).get(kind))
+
+
 def image_model():
+    if cloud_on("stills"):
+        return "ideogram"  # the Ideogram API is the cloud still maker, so the writer writes Ideogram prompts
     m = cfg()["film"].get("image_model")
     return m if m in ("ph3", "ideogram") else "qwen"
 
@@ -1312,7 +1342,15 @@ def use_image_model():
 
 
 def ideogram_inputs(proj, beat):
-    """Reference pictures for Ideogram: only used when the workflow has Load Image nodes mapped in Setup."""
+    """Reference pictures for Ideogram: only used when the workflow has Load Image nodes mapped in Setup.
+    In the cloud the API takes one character picture: the first person who has a face photo."""
+    if cloud_on("stills"):
+        for rid in beat.get("refs", []):
+            r = next((x for x in proj["refs"] if x["id"] == rid), None)
+            path = media_dir(proj["id"], "refs") / r["file"] if r else None
+            if r and r.get("kind") in ("person", "group") and path.exists():
+                return [path], [h3.group_label(r) if r.get("kind") == "group" else r["name"]]
+        return [], []
     slots = sum(1 for k in range(1, 5) if (cfg()["mappings"].get("image_ideogram") or {}).get(f"ref{k}"))
     if not slots:
         return [], []
@@ -1359,14 +1397,14 @@ def still_plan(proj, beat):
     """What the image model will receive for this scene: picture files, picture labels and the final prompt."""
     if image_model() == "ideogram":
         film = cfg()["film"]
-        style = ph3img.shorten(ph3img.clean(proj.get("style_bible", ""))) if film.get("append_style", True) else ""
+        style = ph3img.shorten(ph3img.clean(h3.proj_style(proj))) if film.get("append_style", True) else ""
         files, names = ideogram_inputs(proj, beat)
         prompt = ideogram.for_model(beat["image_prompt"], style, bool(film.get("ideogram_boxes")))
         return files, list(names), False, prompt
     if image_model() == "ph3":
         files, names, follows = ph3_inputs(proj, beat)
         film = cfg()["film"]
-        style = ph3img.shorten(ph3img.clean(proj.get("style_bible", ""))) if film.get("append_style", True) else ""
+        style = ph3img.shorten(ph3img.clean(h3.proj_style(proj))) if film.get("append_style", True) else ""
         scene = ph3img.clean(beat["image_prompt"].strip())
         if beat.get("wardrobe", "").strip() and beat["wardrobe"].strip().lower() not in scene.lower():
             scene = f"{scene} Clothing, exactly: {beat['wardrobe'].strip().rstrip('.')}."
@@ -1398,11 +1436,28 @@ def still_plan(proj, beat):
     stage = staging.text(proj, beat)
     if stage and stage.lower() not in prompt.lower():
         prompt = f"{prompt} {stage}"
-    if film.get("append_style", False) and proj.get("style_bible", "").strip():
-        prompt = f"{prompt} Overall look: {proj['style_bible'].strip()}"
+    if film.get("append_style", False) and h3.proj_style(proj):
+        prompt = f"{prompt} Overall look: {h3.proj_style(proj)}"
     prompt = chain_prefix(proj, beat, rnames, follows, film, prompt)
     labels = [("The previous image" if n is None else n) for n in rnames]
     return rfiles, labels, follows, prompt
+
+
+def cloud_still(job, prompt, rfiles, film, k, count):
+    """One still from the Ideogram API. The prompt is the app's Ideogram JSON, turned into plain sentences."""
+    c = cfg()["cloud"]
+    cost = cloud.still_cost(c)
+    cloud_reserve(cost)
+    paid = False
+    try:
+        w = int(film.get("ideogram_width") or 0) or int(film.get("width") or 0)
+        h = int(film.get("ideogram_height") or 0) or int(film.get("height") or 0)
+        job["message"] = f"Asking Ideogram (take {k}/{count}, about ${cost:.2f})"
+        data, ext = cloud.ideogram_image(c, cloud.plain_prompt(prompt), w, h, rfiles[0] if rfiles else None)
+        paid = True
+    finally:
+        cloud_settle(cost, paid)
+    return data, ext
 
 
 def job_image(pid, bid, count, after=None):
@@ -1420,6 +1475,18 @@ def job_image(pid, bid, count, after=None):
             job["progress"] = k / count
             job["message"] = f"Uploading references (take {k + 1}/{count})"
             rfiles, _labels, _follows, prompt = still_plan(proj, beat)
+            if cloud_on("stills"):
+                data, ext = cloud_still(job, prompt, rfiles, film, k + 1, count)
+                name = f"{bid}_{int(time.time())}_{k}{ext}"
+                (media_dir(pid, "images") / name).write_bytes(data)
+
+                def add_cloud(p, name=name):
+                    b = find_beat(p, bid)
+                    b["images"].append(name)
+                    b["selected_image"] = name
+                    b["still_ok"] = False
+                update_project(pid, add_cloud)
+                continue
             uploaded = [upload_file(f) for f in rfiles]
             if image_model() == "ideogram":
                 if not wf_path("image_ideogram").exists():
@@ -1463,7 +1530,14 @@ def h3_workflow():
     raise RuntimeError("Upload your MiniMax reference-to-video workflow in Setup.")
 
 
-def h3_plan(proj, i):
+def _continues(proj, j):
+    """True when scene j carries straight on from the last frame of scene j-1."""
+    b, prev = proj["beats"][j], proj["beats"][j - 1]
+    from_still = bool(proj.get("start_from_stills") and b.get("selected_image") and b.get("still_ok"))
+    return b.get("link") == "continue" and not h3.age_changed(proj, prev, b) and not from_still
+
+
+def h3_plan(proj, i, force_frame=False):
     """Work out references, the pinned frame source and the prompt for scene i."""
     beat = proj["beats"][i]
     members = h3.selected_refs(proj, beat)
@@ -1476,7 +1550,16 @@ def h3_plan(proj, i):
     aged = bool(prev) and h3.age_changed(proj, prev, beat)
     from_still = bool(proj.get("start_from_stills") and beat.get("selected_image") and beat.get("still_ok"))
     continued = beat.get("link") == "continue" and bool(prev) and not aged and not from_still
-    matched = beat.get("link") == "match" and bool(prev) and not aged
+    cut = ""
+    limit = int(cfg()["minimax"].get("max_chain", 2) or 0)
+    if continued and limit and h3.chain_depth(proj, i, _continues, limit) >= limit:
+        continued = False
+        cut = (f"Scene {i + 1} would be clip number {limit + 1} in a row that carries on from the one before, so it starts "
+               f"fresh with the previous last frame as a guide (Match). Change the limit in Setup > MiniMax video.")
+    elif continued and any(h3.FIXES[k][2] for k in h3.fix_keys(beat)):
+        continued = False
+        cut = "A fix is set for this scene, so it starts fresh from the references instead of carrying on from the last frame."
+    matched = (beat.get("link") == "match" or bool(cut)) and bool(prev) and not aged
     prev_video = prev.get("selected_video") if continued else None
     guide_video = prev.get("selected_video") if matched else None
     still = None
@@ -1484,25 +1567,29 @@ def h3_plan(proj, i):
         still = beat["selected_image"]
     if not files and not continued and not still:
         raise RuntimeError("Open the scene and click the characters (or place) that should be in it.")
-    show = cfg()["minimax"].get("show_frame_to_prompt", True)
+    show = force_frame or cfg()["minimax"].get("show_frame_to_prompt", True)
     frame_pic = len(files) + 1 if (continued or still) and show else None
     match_pic = len(files) + (1 if frame_pic else 0) + 1 if matched else None
-    if len(files) + bool(frame_pic) + bool(match_pic) > 9:
+    nxt = proj["beats"][i + 1] if i + 1 < len(proj["beats"]) else None
+    end_still = nxt["selected_image"] if proj.get("pin_next_still") and nxt and nxt.get("selected_image") and nxt.get("still_ok") else None
+    end_pic = len(files) + (1 if frame_pic else 0) + (1 if match_pic else 0) + 1 if end_still else None
+    if len(files) + bool(frame_pic) + bool(match_pic) + bool(end_pic) > 9:
         raise RuntimeError("MiniMax takes at most 9 pictures. Untick some references in this scene.")
     override = (beat.get("prompt_override") or "").strip()
     refs_dir = media_dir(proj["id"], "refs")
-    voices = [] if override else h3.scene_voices(proj, beat, members, exists=lambda fn: (refs_dir / fn).exists())
+    voices = [] if override or any(h3.FIXES[k][3] for k in h3.fix_keys(beat)) else h3.scene_voices(proj, beat, members, exists=lambda fn: (refs_dir / fn).exists())
     prompt = override or h3.compose_prompt(proj, beat, members, bool(continued or still), frame_pic, voices,
-                                            timeline=bool(cfg()["minimax"].get("timeline", True)), match_picture=match_pic)
+                                            timeline=bool(cfg()["minimax"].get("timeline", True)), match_picture=match_pic,
+                                            end_picture=end_pic)
     missing = [n for n in beat.get("characters", [])
                if not any(h3.same_person(str(n), r["name"]) for r in people)]
-    warning = f"No photo is ticked for: {', '.join(map(str, missing))}." if missing else ""
-    return {"files": files, "child": h3.has_child(beat, people, prompt), "continued": continued,
+    warning = " ".join(x for x in (f"No photo is ticked for: {', '.join(map(str, missing))}." if missing else "", cut) if x)
+    return {"end_still": end_still, "end_pic": end_pic, "chain_cut": bool(cut), "files": files, "child": h3.has_child(beat, people, prompt), "continued": continued,
             "prev_video": prev_video, "still": still, "frame_pic": frame_pic, "prompt": prompt, "warning": warning,
             "voices": voices, "matched": matched, "guide_video": guide_video, "match_pic": match_pic}
 
 
-def job_minimax(pid, bid, seconds, draft=False, make_final=False, test=False):
+def job_minimax(pid, bid, seconds, draft=False, make_final=False, test=False, keep_seed=False):
     """draft: small and quick, to check the shot. make_final: re-render the selected draft at full size with the same seed.
     test: render this scene on its own (from references) even if it normally continues the previous clip."""
     def run(job):
@@ -1514,12 +1601,14 @@ def job_minimax(pid, bid, seconds, draft=False, make_final=False, test=False):
         if not beat.get("approved"):
             raise RuntimeError(f"Scene {i + 1} isn't approved yet. Check the dialogue, then tick Approved.")
         seed = None
-        if make_final:
+        if make_final or keep_seed:
             rec = next((v for v in beat["videos"] if v["file"] == beat.get("selected_video")), None)
             seed = (rec or {}).get("seed")
         if test:
             proj = copy.deepcopy(proj)
             proj["beats"][i]["link"] = "new_shot"
+        if cloud_on("video"):
+            return minimax_cloud(job, pid, proj, i, seconds, draft, make_final, seed, test)
         plan = h3_plan(proj, i)
         refs = []
         job["message"] = "Uploading references"
@@ -1550,6 +1639,11 @@ def job_minimax(pid, bid, seconds, draft=False, make_final=False, test=False):
                 raise RuntimeError("The previous clip file is missing.")
             job["message"] = f"Taking the last frame of scene {i} as a guide"
             refs.append(upload_file(h3.last_frame(src, media_dir(pid, "frames") / f"{bid}_guide.png")))
+        last = None
+        if plan["end_still"]:
+            job["message"] = "Uploading the next scene's still"
+            last = upload_file(media_dir(pid, "images") / plan["end_still"])
+            refs.append(last)
         wf, _ = h3_workflow()
         mm = cfg()["minimax"]
         audio = []
@@ -1561,7 +1655,7 @@ def job_minimax(pid, bid, seconds, draft=False, make_final=False, test=False):
         seed = seed if seed is not None else random.randint(0, 2 ** 53)
         graph = h3.build(wf, plan["prompt"], refs, seconds, first_frame=first, ref_audios=audio, skip_loras=mm.get("skip_loras", []),
                          prefix=f"local-director/{pid}/scene{i + 1:02d}", width=width, height=height, seed=seed,
-                         child_scene=plan["child"])
+                         child_scene=plan["child"], last_frame=last)
         job["message"] = "Freeing the GPU"
         writer.unload_ollama(cfg()["llm"])
         job["message"] = f"Rendering scene {i + 1}" + (" (draft)" if draft else " (final)" if make_final else "")
@@ -1571,10 +1665,11 @@ def job_minimax(pid, bid, seconds, draft=False, make_final=False, test=False):
         (media_dir(pid, "videos") / name).write_bytes(data)
         job["message"] = "Saving the last frame"
         h3.last_frame(media_dir(pid, "videos") / name, media_dir(pid, "frames") / f"{Path(name).stem}_last.png")
+        length = clip_length_info(media_dir(pid, "videos") / name, seconds)
 
         def add(p):
             b = find_beat(p, bid)
-            b["videos"].append({"file": name, "backend": "minimax", "seconds": seconds, "created": now(),
+            b["videos"].append({**length, "end_pinned": bool(last), "fixes": h3.fix_keys(beat), "file": name, "backend": "minimax", "seconds": seconds, "created": now(),
                                 "voices": [v["name"] for v in plan["voices"]],
                                 "continued_from": plan["prev_video"], "matched_from": plan["guide_video"], "pinned": bool(first),
                                 "prompt": plan["prompt"], "draft": bool(draft), "seed": seed, "test": bool(test),
@@ -1584,21 +1679,105 @@ def job_minimax(pid, bid, seconds, draft=False, make_final=False, test=False):
     return run
 
 
-def job_join(pid, drafts=False):
+def clip_length_info(path, planned):
+    """{'real_seconds', 'short'}: the real length of a finished clip against the planned seconds."""
+    try:
+        real = round(h3.probe(path)["seconds"], 2)
+    except RuntimeError:
+        return {}
+    return {"real_seconds": real, "short": h3.short_clip(planned, real)}
+
+
+def minimax_cloud(job, pid, proj, i, seconds, draft, make_final, seed, test=False):
+    """Render scene i on fal.ai. There is no first-frame input there, so the previous clip's last frame (continue, match)
+    or the approved still goes in as one more reference picture, as Match mode already does."""
+    c = cfg()["cloud"]
+    bid = proj["beats"][i]["id"]
+    res = cloud.check_resolution(c, c["draft_res"] if draft and not make_final else c["final_res"])
+    plan = h3_plan(proj, i, force_frame=True)
+    refs_dir = media_dir(pid, "refs")
+    images = []
+    for fn in plan["files"]:
+        if not (refs_dir / fn).exists():
+            raise RuntimeError("A reference image is missing. Add it again on the Story tab.")
+        images.append(refs_dir / fn)
+    frame = None
+    if plan["continued"]:
+        if not plan["prev_video"]:
+            raise RuntimeError(f"Render scene {i} first - scene {i + 1} continues from its last frame.")
+        src = media_dir(pid, "videos") / plan["prev_video"]
+        if not src.exists():
+            raise RuntimeError("The previous clip file is missing.")
+        frame = h3.last_frame(src, media_dir(pid, "frames") / f"{bid}_start.png")
+    elif plan["still"]:
+        frame = media_dir(pid, "images") / plan["still"]
+    if frame and plan["frame_pic"]:
+        images.append(frame)
+    if plan["matched"]:
+        if not plan["guide_video"]:
+            raise RuntimeError(f"Render scene {i} first - scene {i + 1} uses its last frame as a guide.")
+        src = media_dir(pid, "videos") / plan["guide_video"]
+        if not src.exists():
+            raise RuntimeError("The previous clip file is missing.")
+        images.append(h3.last_frame(src, media_dir(pid, "frames") / f"{bid}_guide.png"))
+    if plan["end_still"]:
+        images.append(media_dir(pid, "images") / plan["end_still"])
+    if plan["child"] and h3.ADULT_ONLY.search(plan["prompt"]):
+        raise RuntimeError("This scene includes a child, so adult or body-focused wording is not allowed in it.")
+    cost = cloud.video_cost(c, res, seconds, len(images))
+    cloud_reserve(cost)
+    paid = False
+    try:
+        job["message"] = "Uploading references to fal.ai"
+        urls = [cloud.fal_upload(c, p) for p in images]
+        audio = [cloud.fal_upload(c, refs_dir / v["file"]) for v in plan["voices"]]
+        seed = seed if seed is not None else random.randint(0, 2 ** 31 - 1)
+        args = cloud.fal_args(c, plan["prompt"], seconds, res, urls, audio, seed)
+        job["message"] = f"Sending scene {i + 1} to fal.ai ({res}, about ${cost:.2f})"
+        data, rid = cloud.fal_video(c, args, job)
+        paid = True
+    finally:
+        cloud_settle(cost, paid)
+    name = f"{bid}_minimax_{int(time.time() * 1000)}.mp4"
+    (media_dir(pid, "videos") / name).write_bytes(data)
+    job["message"] = "Saving the last frame"
+    h3.last_frame(media_dir(pid, "videos") / name, media_dir(pid, "frames") / f"{Path(name).stem}_last.png")
+    clip = {}
+    try:
+        info = h3.probe(media_dir(pid, "videos") / name)
+        clip = {"size": [info["width"], info["height"]]}
+    except RuntimeError:
+        pass
+    clip.update(clip_length_info(media_dir(pid, "videos") / name, cloud.clip_length(c, seconds)))
+
+    def add(p):
+        b = find_beat(p, bid)
+        b["videos"].append({"file": name, "backend": "minimax", "seconds": seconds, "created": now(),
+                            "voices": [v["name"] for v in plan["voices"]], "continued_from": None,
+                            "matched_from": plan["guide_video"], "pinned": False, "prompt": plan["prompt"],
+                            "draft": bool(draft), "seed": seed, "test": bool(test), "size": clip.get("size"),
+                            "cloud": "fal", "model": c["video_model"], "res": res, "cost": cost,
+                            "real_seconds": clip.get("real_seconds"), "short": clip.get("short", False),
+                            "fixes": h3.fix_keys(b), "end_pinned": bool(plan["end_still"])})
+        b["selected_video"] = name
+    update_project(pid, add)
+
+
+def job_join(pid, drafts=False, fade=None, music=None):
     def run(job):
         proj = load_project(pid)
-        clips, prev = [], None
+        clips, prev, prev_of = [], None, None
         rough = []
         for i, b in enumerate(proj["beats"]):
             fn = b.get("selected_video")
             if not fn or not (media_dir(pid, "videos") / fn).exists():
                 raise RuntimeError(f"Scene {i + 1} has no video yet.")
             rec = next((v for v in b["videos"] if v["file"] == fn), {})
-            drop = bool(prev and rec.get("continued_from") == prev)
+            drop = bool(prev and rec.get("continued_from") in (prev, prev_of))
             if rec.get("draft"):
                 rough.append(i + 1)
             clips.append((media_dir(pid, "videos") / fn, drop))
-            prev = fn
+            prev, prev_of = fn, rec.get("enhanced_of")
         if not clips:
             raise RuntimeError("There are no scenes to join.")
         if rough and not drafts:
@@ -1606,7 +1785,14 @@ def job_join(pid, drafts=False):
         job["message"] = f"Joining {len(clips)} clips"
         out = pdir(pid) / "film"
         out.mkdir(exist_ok=True)
-        h3.join(clips, out / "film.mp4")
+        cutset = proj.get("cut") or {}
+        fade_s = float(cutset.get("fade") or 0) if fade is None else float(fade)
+        bed = None
+        if (cutset.get("music") if music is None else music):
+            bed = pdir(pid) / "music" / Path(str(cutset.get("music"))).name
+            if not bed.exists():
+                raise RuntimeError("The music file is missing. Add it again under Join film options.")
+        h3.join(clips, out / "film.mp4", fade=fade_s, music=bed, music_db=float(cutset.get("music_db", -18)))
 
         def done(p):
             p["film"] = {"file": "film.mp4", "created": now(), "clips": len(clips)}
@@ -1792,7 +1978,48 @@ def public_cfg():
         c["llm"][k]["key_set"] = bool(c["llm"][k].get("api_key")) or \
             (k == "gemini" and bool(writer.gemini_key(c["llm"])))
         c["llm"][k]["api_key"] = ""
+    cl = cloud.settings(c.get("cloud"))
+    cl["fal_key_set"], cl["ideogram_key_set"] = bool(cl["fal_key"]), bool(cl["ideogram_key"])
+    cl["fal_key"] = cl["ideogram_key"] = ""
+    cl["models"] = {k: {"label": m["label"], "resolutions": list(m["prices"])} for k, m in cloud.VIDEO_MODELS.items()}
+    c["cloud"] = cl
     return c
+
+
+def put_cloud(c, body):
+    """Save the Cloud rendering card. A blank key keeps the saved one; '-' removes it."""
+    cl = cloud.settings(c.get("cloud"))
+    for k in ("video", "stills"):
+        if k in body:
+            cl[k] = bool(body[k])
+    for k in ("video_model", "draft_res", "final_res", "aspect", "expansion", "ideogram_speed"):
+        if body.get(k):
+            cl[k] = str(body[k])
+    if cl["ideogram_speed"] not in ("FLASH", "TURBO", "DEFAULT", "QUALITY"):
+        cl["ideogram_speed"] = "DEFAULT"
+    if cl["video_model"] not in cloud.VIDEO_MODELS:
+        cl["video_model"] = "h3"
+    prices = cloud.VIDEO_MODELS[cl["video_model"]]["prices"]
+    for k, dflt in (("draft_res", "480P"), ("final_res", "2K")):
+        if cl[k] not in prices:  # a resolution the new model does not have: take its nearest choice
+            cl[k] = dflt if dflt in prices else list(prices)[0 if k == "draft_res" else -2]
+    if "cap" in body:
+        try:
+            cl["cap"] = max(0.0, float(body["cap"] or 0))
+        except (TypeError, ValueError):
+            raise ApiError("The spending cap must be a number of dollars (0 = no cap).")
+    if body.get("reset_spent"):
+        cl["spent"] = 0.0
+    for k in ("fal_key", "ideogram_key"):
+        v = str(body.get(k) or "").strip()
+        if v:
+            cl[k] = "" if v == "-" else v
+    for k in ("fal_queue", "fal_upload", "ideogram_url"):
+        if body.get(k):
+            cl[k] = str(body[k]).strip()
+    if isinstance(body.get("prices"), dict):
+        cl["prices"] = {str(k): float(v) for k, v in body["prices"].items() if str(v).strip() != ""}
+    c["cloud"] = cl
 
 
 @app.route("/api/config", methods=["GET", "PUT"])
@@ -1822,6 +2049,8 @@ def api_config():
             for k in ("comfy", "film", "minimax"):
                 if k in body:
                     c[k].update(body[k])
+            if "cloud" in body:
+                put_cloud(c, body["cloud"] or {})
             for k in ("clip_seconds", "fps", "width", "height", "ph3_width", "ph3_height",
                       "ideogram_width", "ideogram_height"):
                 c["film"][k] = int(c["film"].get(k) or 0)
@@ -1837,6 +2066,7 @@ def api_config():
             for k, dflt in (("draft_width", 1344), ("draft_height", 768)):
                 c["minimax"][k] = (int(c["minimax"].get(k) or 0) // 32 * 32) or dflt
             c["minimax"]["timeline"] = bool(c["minimax"].get("timeline", True))
+            c["minimax"]["max_chain"] = max(0, min(20, int(c["minimax"].get("max_chain") or 0)))
             save_cfg(c)
     return jsonify(public_cfg())
 
@@ -1909,7 +2139,7 @@ def api_projects():
 
 
 PROJECT_FIELDS = {"name", "theme", "notes", "duration_sec", "clip_seconds", "language", "style_pref", "auto_length", "score", "title",
-                  "logline", "style_bible", "characters", "locations", "use_costumes", "auto_director", "avoid", "start_from_stills"}
+                  "logline", "style_bible", "characters", "locations", "use_costumes", "auto_director", "avoid", "start_from_stills", "pin_next_still", "cut"}
 
 
 @app.route("/api/projects/<pid>", methods=["GET", "PATCH", "DELETE"])
@@ -1923,7 +2153,17 @@ def api_project(pid):
         def setp(p):
             for k, v in body.items():
                 if k in PROJECT_FIELDS:
-                    p[k] = int(v) if k in ("duration_sec", "clip_seconds") else v
+                    if k == "cut":
+                        old = p.get("cut") or {}  # read the saved values BEFORE replacing them, so a partial update keeps the rest
+                        v = v if isinstance(v, dict) else {}
+                        try:
+                            p[k] = {"fade": max(0.0, min(3.0, float(v.get("fade", old.get("fade", 0)) or 0))),
+                                    "music": str(old.get("music", "") or ""),  # the file name is only set by the music upload
+                                    "music_db": max(-40.0, min(0.0, float(v.get("music_db", old.get("music_db", -18)) or -18)))}
+                        except (TypeError, ValueError):
+                            raise ApiError("Fade and music volume must be numbers.")
+                    else:
+                        p[k] = int(v) if k in ("duration_sec", "clip_seconds") else v
             if "characters" in body or "locations" in body:
                 assign_refs(p)
         update_project(pid, setp)
@@ -1970,16 +2210,35 @@ def api_h3_prompt(pid, bid):
     find_beat(proj, bid)
     i = next(k for k, b in enumerate(proj["beats"]) if b["id"] == bid)
     try:
-        plan = h3_plan(proj, i)
+        plan = h3_plan(proj, i, force_frame=cloud_on("video"))
     except RuntimeError as e:
         return jsonify({"prompt": "", "problem": str(e)})
     return jsonify({"prompt": plan["prompt"], "problem": "", "warning": plan["warning"], "pictures": len(plan["files"]),
-                    "continued": plan["continued"]})
+                    "continued": plan["continued"], "matched": plan["matched"], "chain_cut": plan["chain_cut"],
+                    "end_still": plan["end_still"], "end_pic": plan["end_pic"]})
 
 
 def _busy_scenes(pid):
     return {j["bid"] for j in list(JOBS.values())
             if j["pid"] == pid and j["kind"] == "video" and j["status"] in ("queued", "running")}
+
+
+@app.route("/api/projects/<pid>/cloud-estimate")
+def api_cloud_estimate(pid):
+    """What the rest of the film would cost in the cloud, for the line above the scenes."""
+    proj = load_project(pid)
+    c = cloud.settings(cfg().get("cloud"))
+    todo = [b for b in proj["beats"] if not any(v["backend"] == "minimax" for v in b["videos"])]
+    drafted = [b for b in proj["beats"]
+               if next((v for v in b["videos"] if v["file"] == b.get("selected_video") and v.get("draft")), None)]
+
+    def items(beats):
+        return [(writer.beat_seconds(proj, b), len(h3.member_files(h3.selected_refs(proj, b)))) for b in beats]
+    est, up = cloud.estimate(c, items(todo)), cloud.estimate(c, items(drafted))
+    return jsonify({"on": bool(c["video"]), "stills": bool(c["stills"]), "model": c["video_model"],
+                    "label": cloud.model_of(c)["label"], "draft_res": c["draft_res"], "final_res": c["final_res"],
+                    "scenes_left": len(todo), "left_draft": est["draft"], "left_final": est["final"],
+                    "drafts": len(drafted), "finals": up["final"], "cap": c["cap"], "spent": c["spent"]})
 
 
 @app.route("/api/projects/<pid>/render-remaining", methods=["POST"])
@@ -2240,7 +2499,7 @@ def api_plan(pid):
 BEAT_FIELDS = {"title", "summary", "characters", "location", "shot", "image_prompt", "video_prompt",
                "dialogue", "refs", "selected_image", "selected_video", "link", "wardrobe", "scene_card",
                "action", "camera", "sound", "approved", "prompt_override", "use_still", "ages", "still_follow", "outfits",
-               "blocking", "shot_size", "angle", "move", "shot_type", "seconds", "still_ok", "shot_locked", "shot_why", "camera_hand", "key_scene"}
+               "blocking", "shot_size", "angle", "move", "shot_type", "seconds", "still_ok", "shot_locked", "shot_why", "camera_hand", "key_scene", "fixes"}
 
 
 @app.route("/api/projects/<pid>/beats", methods=["POST"])
@@ -2424,6 +2683,89 @@ def api_beat_image(pid, bid):
     count = max(1, min(8, int((request.get_json(silent=True) or {}).get("count", 1))))
     find_beat(load_project(pid), bid)
     return jsonify(job_public(submit("comfy", "image", f"Image x{count}", job_image(pid, bid, count), pid, bid)))
+
+
+@app.route("/api/projects/<pid>/beats/<bid>/fix", methods=["POST"])
+def api_beat_fix(pid, bid):
+    """'What went wrong?': add the matching correction to this scene's prompt only, then render the scene again."""
+    body = request.get_json(silent=True) or {}
+    proj = load_project(pid)
+    beat = find_beat(proj, bid)
+    if body.get("clear"):
+        one = body.get("clear") if body.get("clear") in h3.FIXES else None  # a key takes off that one correction; anything else clears all
+        update_project(pid, lambda p: find_beat(p, bid).__setitem__(
+            "fixes", [k for k in (find_beat(p, bid).get("fixes") or []) if one and k != one]))
+        return jsonify(load_project(pid))
+    key = body.get("problem")
+    if key not in h3.FIXES:
+        raise ApiError("Pick what went wrong first.")
+    rec = next((v for v in beat["videos"] if v["file"] == beat.get("selected_video")), None)
+    if not rec:
+        raise ApiError("Render a clip first, then tell me what went wrong with it.")
+    if bid in _busy_scenes(pid):
+        raise ApiError("This scene is already rendering.")
+    update_project(pid, lambda p: find_beat(p, bid).__setitem__(
+        "fixes", [k for k in dict.fromkeys(list(find_beat(p, bid).get("fixes") or []) + [key]) if k in h3.FIXES]))
+    i = proj["beats"].index(beat)
+    draft = bool(rec.get("draft"))
+    job = submit("comfy", "video", f"Scene {i + 1} (fix: {h3.FIXES[key][0].lower()})",
+                 job_minimax(pid, bid, writer.beat_seconds(proj, beat), draft=draft,
+                                        keep_seed=not h3.FIXES[key][2]), pid, bid)  # speech/positions change only that layer; face/outfit start fresh
+    return jsonify(job_public(job))
+
+
+def job_enhance(pid, bid):
+    def run(job):
+        proj = load_project(pid)
+        beat = find_beat(proj, bid)
+        rec = next((v for v in beat["videos"] if v["file"] == beat.get("selected_video")), None)
+        src = media_dir(pid, "videos") / (rec or {}).get("file", "-")
+        if not rec or not src.exists():
+            raise RuntimeError("This scene has no clip to upscale.")
+        name = f"{bid}_minimax_{int(time.time() * 1000)}_x2.mp4"
+        job["message"] = "Upscaling the clip (about twice the size)"
+        h3.enhance(src, media_dir(pid, "videos") / name)
+        h3.last_frame(media_dir(pid, "videos") / name, media_dir(pid, "frames") / f"{Path(name).stem}_last.png")
+        info = h3.probe(media_dir(pid, "videos") / name)
+
+        def add(p):
+            b = find_beat(p, bid)
+            b["videos"].append({**rec, "file": name, "created": now(), "enhanced": True, "enhanced_of": rec["file"],
+                                "size": [info["width"], info["height"]]})
+            b["selected_video"] = name
+        update_project(pid, add)
+    return run
+
+
+@app.route("/api/projects/<pid>/beats/<bid>/enhance", methods=["POST"])
+def api_beat_enhance(pid, bid):
+    find_beat(load_project(pid), bid)
+    return jsonify(job_public(submit("tools", "enhance", "Upscale clip", job_enhance(pid, bid), pid, bid)))
+
+
+@app.route("/api/projects/<pid>/music-file", methods=["POST", "DELETE"])
+def api_music_file(pid):
+    """The sound file laid under the film when it is joined."""
+    load_project(pid)
+    folder = pdir(pid) / "music"
+    if request.method == "DELETE":
+        shutil.rmtree(folder, ignore_errors=True)
+        update_project(pid, lambda p: p.setdefault("cut", {}).update(music=""))
+        return jsonify(load_project(pid))
+    f = request.files.get("file")
+    if not f or Path(f.filename or "").suffix.lower() not in h3.AUDIO_EXT:
+        raise ApiError("Choose a sound file (wav, mp3, flac, ogg, m4a or aac).")
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    name = "bed" + Path(f.filename).suffix.lower()
+    f.save(folder / name)
+    try:
+        h3.audio_seconds(folder / name)
+    except RuntimeError as e:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise ApiError(str(e))
+    update_project(pid, lambda p: p.setdefault("cut", {}).update(music=name))
+    return jsonify(load_project(pid))
 
 
 def pic_labels(proj, beat, files, labels):

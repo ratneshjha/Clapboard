@@ -316,7 +316,7 @@ function renderStory(){
       <div><label>Seconds per video clip</label><select id="f_clip">${[5,6,8,10,12,15].map(v=>`<option ${v==clip?'selected':''}>${v}</option>`).join('')}</select></div>
       <div><label>Dialogue language</label><input id="f_lang" value="${esc(p.language)}"></div>
     </div>
-    <div class="row"><div><label>Visual style <small class="mute">(leave empty and the writer chooses what suits the story)</small></label><textarea id="f_style" style="min-height:56px" placeholder="e.g. warm golden-hour light, natural skin tones, calm static camera">${esc(p.style_pref)}</textarea></div>
+    <div class="row"><div><label>Visual style <small class="mute">(leave empty and the writer chooses what suits the story)</small></label><textarea id="f_style" style="min-height:56px" placeholder="e.g. warm golden-hour light, natural skin tones, calm static camera">${esc(p.style_pref)}</textarea>${!p.style_pref&&p.style_bible?`<div class="hint"><b>The writer chose:</b> ${esc(p.style_bible)}</div>`:''}</div>
       <div><label>Extra notes (optional)</label><textarea id="f_notes" style="min-height:56px" placeholder="tone, ending you want, things to avoid…">${esc(p.notes)}</textarea></div></div>
     <div class="actions"><button class="b p" id="planBtn">✨ Break into beats &amp; write scripts</button>
       <span class="hint">Uses the Writer chosen at the top. Plans the beats first, then writes the scenes a few at a time.</span></div>
@@ -393,11 +393,22 @@ const dismissNote=guard(async(i)=>{S.project=await api(`/api/projects/${P().id}/
 const continuityCheck=guard(async()=>{await api(`/api/projects/${P().id}/continuity`,'POST',{});toast2('The script supervisor is reading the scenes…');pollJobs()});
 const makeSubs=guard(async()=>{const lang=prompt('Also translate the subtitles into (leave empty for none):','English');if(lang===null)return;await api(`/api/projects/${P().id}/subtitles`,'POST',{language:lang});toast2('Writing subtitles…');pollJobs()});
 function subLinks(p){return p.subtitles?p.subtitles.files.map(f=>`<a href="/film-file/${p.id}/${esc(f.file)}">⬇ ${esc(f.file)}${f.language?` (${esc(f.language)})`:''}</a>`).join(''):''}
+function outfitInfo(r){
+  const cs=P().costumes||{},key=Object.keys(cs).find(n=>n.toLowerCase()===r.name.toLowerCase()),list=key?cs[key]:{};
+  const letters=(r.bodies||[]).map(b=>String(b.outfit||'').toUpperCase()),warn=[];
+  const dup=[...new Set(letters.filter((l,i)=>l&&letters.indexOf(l)!==i))];
+  if(dup.length)warn.push(`More than one photo for outfit ${dup.join(', ')}: only the first is used.`);
+  if(letters.includes('')&&letters.length>1)warn.push('A photo marked “any outfit” sits beside lettered photos: it is only used when a scene’s outfit has no photo of its own.');
+  letters.filter(l=>l&&key&&!list[l]).forEach(l=>warn.push(`A photo is marked outfit ${l}, but the costume list has no outfit ${l} for ${r.name}.`));
+  if(letters.length)Object.keys(list).filter(l=>!letters.includes(l)).forEach(l=>warn.push(`Outfit ${l} (${String(list[l]).slice(0,40)}) has no photo: scenes wearing it use the written costume.`));
+  return {list,warn};
+}
 function bodiesBox(r){
   const letters=Object.keys((P().costumes||{})[Object.keys(P().costumes||{}).find(n=>n.toLowerCase()===r.name.toLowerCase())]||{});
   const L=letters.length?letters:['A','B','C','D'];
   return `<div class="bodies"><div class="hint" title="Full-length photo in the exact outfit. The headshot gives the face, this photo gives the clothes.">Full-length outfit photos</div>
-    <div class="bimgs">${(r.bodies||[]).map(b=>`<div class="bimg" title="Outfit ${esc(b.outfit||'any')}"><img src="${media('refs',b.file)}"><i>${esc(b.outfit||'any')}</i><button class="x" onclick="delBody('${r.id}','${b.file}')">×</button></div>`).join('')}</div>
+    <div class="bimgs">${(r.bodies||[]).map(b=>`<div class="bimg" title="Outfit ${esc(b.outfit||'any')}"><img src="${media('refs',b.file)}"><i>${esc(b.outfit||'any')}${outfitInfo(r).list[String(b.outfit||'').toUpperCase()]?' ('+esc(String(outfitInfo(r).list[String(b.outfit).toUpperCase()]).slice(0,18))+')':''}</i><button class="x" onclick="delBody('${r.id}','${b.file}')">×</button></div>`).join('')}</div>
+    ${outfitInfo(r).warn.map(w=>`<div class="warn">${esc(w)}</div>`).join('')}
     <div class="row2"><select id="bo_${r.id}" title="Which outfit is this photo?">${L.map(x=>`<option>${esc(x)}</option>`).join('')}<option value="">any outfit</option></select>
     <label class="b s addbody">+ Add<input type="file" accept="image/png,image/jpeg,image/webp" style="display:none" onchange="addBody('${r.id}',this)"></label></div></div>`;
 }
@@ -443,15 +454,26 @@ const startsFromStill=(p,b)=>!!(p.start_from_stills&&b.selected_image&&b.still_o
 function isStale(i){
   const b=P().beats[i];if(i===0||b.link!=='continue'||!b.selected_video||ageJump(P().beats[i-1],b)||startsFromStill(P(),b))return false;
   const v=b.videos.find(x=>x.file===b.selected_video);
-  return !!(v&&v.backend==='minimax'&&v.continued_from!==P().beats[i-1].selected_video);
+  const pv=P().beats[i-1],pr=pv.videos.find(x=>x.file===pv.selected_video);
+  return !!(v&&v.backend==='minimax'&&v.continued_from!==pv.selected_video&&!(pr&&pr.enhanced_of&&v.continued_from===pr.enhanced_of));
 }
+async function showCloudLine(){
+  const el=document.getElementById('cloudline');if(!el||!S.project)return;
+  try{const e=await api('/api/projects/'+S.project.id+'/cloud-estimate');
+    if(!e.on){el.textContent='';return}
+    const cap=e.cap>0?` · cap $${e.cap.toFixed(2)}, spent $${e.spent.toFixed(2)}`:` · spent $${e.spent.toFixed(2)}`;
+    el.textContent=`☁ ${e.label}: ${e.scenes_left} scene${e.scenes_left===1?'':'s'} left — about $${e.left_draft.toFixed(2)} as drafts (${e.draft_res}), $${e.left_final.toFixed(2)} final (${e.final_res})`+(e.drafts?` · $${e.finals.toFixed(2)} to finish ${e.drafts} draft${e.drafts>1?'s':''}`:'')+cap;
+  }catch(_){el.textContent=''}}
 function renderBoard(){
+  renderBoardInner();showCloudLine()}
+function renderBoardInner(){
   const p=P();
   if(!p.beats.length){$('#main').innerHTML=`<div class="card"><h2>No storyboard yet</h2><p class="mute">Write your story on the Story tab and press “Break into beats”.</p></div>`;return}
   const secs=p.beats.reduce((t,b)=>t+beatSecs(b),0),unwritten=p.beats.filter(b=>!b.action&&!b.prompt_override&&!b.legacy_prompt).length;
   const mv=p.beats.filter(b=>b.shot_size).length;
   $('#main').innerHTML=`<div class="toolbar2">
     <div class="ttl"><b>${esc(p.title||p.name)}</b><span class="mute">${p.beats.length} scenes · about ${Math.floor(secs/60)}m ${secs%60}s · ${p.beats.filter(b=>b.approved).length} approved · ${p.beats.filter(b=>b.still_ok).length} stills approved · ${p.beats.filter(b=>b.videos.length).length} with video</span></div><div class="sp"></div>
+    <span id="cloudline" class="hint"></span>
     <button class="b" onclick="addScene()">+ Scene</button>
     <details class="menu"><summary class="b">Tools ▾</summary><div class="pop">
       <button onclick="stagingPlan()">🎬 Plan positions and shots${mv?' again':''}</button>
@@ -465,6 +487,8 @@ function renderBoard(){
       <button onclick="refsOnly()">All scenes: start from references only</button>
       <button title="Every scene starts fresh and sharp from the references. The previous clip's last frame is only a guide for place, positions and clothes." onclick="matchAll()">All scenes: Match start (fresh, last frame as guide)</button>
       <button title="When a scene has an approved still, its clip opens on that still instead of the previous clip's last frame. Sharper, and the stills already follow each other." onclick="toggleStillStart()">${p.start_from_stills?'✓':'○'} Start every clip from its approved still (${p.beats.filter(b=>startsFromStill({start_from_stills:true},b)).length} ready)</button>
+      <button title="Each clip ends on the next scene's approved still, so the clips meet at a known picture (needs the next still approved). With fal.ai the still goes in as a reference; in ComfyUI it is also pinned as the last frame." onclick="togglePinNext()">${p.pin_next_still?'✓':'○'} End every clip on the next scene's approved still</button>
+      <button title="Dip to black between clips, and a music file laid under the whole film (lowered, ducked under speech, faded out)." onclick="cutOptions()">🎞 Join options: fades and music${(p.cut&&(p.cut.fade||p.cut.music))?' ✓':''}</button>
       <hr><button onclick="exportAll()">Save storyboard files to a folder</button>
       <button title="Writes an .srt timed from your clips, optionally translated, and adds it to the joined film." onclick="makeSubs()">💬 Make subtitles (.srt)</button>
       ${subLinks(p)}
@@ -502,6 +526,15 @@ const imagesAll=guard(async()=>{const r=await api(`/api/projects/${P().id}/image
 const stillsFrom=guard(async()=>{const n=P().beats.length-P().beats.indexOf(curBeat());if(!confirm(`Make a new still for ${n} scene(s), in order? Old stills are kept.`))return;if(document.activeElement)document.activeElement.blur();await new Promise(r=>setTimeout(r,250));const r=await api(`/api/projects/${P().id}/images-all`,'POST',{from:S.open});toast2(`Queued ${r.length} stills.`);pollJobs()});
 const refsOnly=guard(async()=>{if(!confirm('Set every scene to start from references only (no previous last frame)?'))return;S.project=await api(`/api/projects/${P().id}/link-all`,'POST',{mode:'new_shot'});renderBoard()});
 const matchAll=guard(async()=>{if(!confirm('Set every scene to start fresh from the references, with the previous last frame only as a guide?'))return;S.project=await api(`/api/projects/${P().id}/link-all`,'POST',{mode:'match'});renderBoard()});
+const togglePinNext=guard(async()=>{const on=!P().pin_next_still;S.project=await api('/api/projects/'+P().id,'PATCH',{pin_next_still:on});toast2(on?'Clips now end on the next scene’s approved still. Re-render the scenes you want to change.':'Clips no longer end on the next still.');renderBoardIf()});
+const cutOptions=guard(async()=>{const c=P().cut||{};
+  const f=prompt('Dip to black between clips, in seconds (0 = hard cuts, e.g. 0.5):',c.fade||0);if(f===null)return;
+  let body={fade:+f||0};
+  if(c.music){const k=prompt(`Music "${c.music}" is added under the film. Volume in dB (-18 is quiet, 0 is full). Type REMOVE to take the music away:`,c.music_db??-18);if(k===null)return;
+    if(String(k).trim().toUpperCase()==='REMOVE'){S.project=await api('/api/projects/'+P().id+'/music-file','DELETE')}else body.music_db=+k}
+  else if(confirm('Add a music file under the film? (OK = choose a file, Cancel = fades only)')){const inp=document.createElement('input');inp.type='file';inp.accept='audio/*';
+    await new Promise(res=>{inp.onchange=async()=>{if(inp.files[0]){const fd=new FormData();fd.append('file',inp.files[0]);try{S.project=await api('/api/projects/'+P().id+'/music-file','POST',fd)}catch(e){toast2(e.message||String(e))}}res()};inp.oncancel=res;inp.click()})}
+  S.project=await api('/api/projects/'+P().id,'PATCH',{cut:body});toast2('Saved. Press Join film to make the cut.');renderBoardIf()});
 const toggleStillStart=guard(async()=>{const on=!P().start_from_stills;S.project=await api('/api/projects/'+P().id,'PATCH',{start_from_stills:on});const n=P().beats.filter(b=>startsFromStill({start_from_stills:true},b)).length;toast2(on?`On. ${n} scene${n===1?'':'s'} will open on an approved still. The rest keep their normal start.`:'Off. Scenes use their own start again.');renderBoard();if(S.open)drawMedia()});
 const exportAll=guard(async()=>{const r=await api(`/api/projects/${P().id}/export`,'POST');await api(`/api/projects/${P().id}/open-folder`,'POST',{export:true});toast2(`Exported ${r.videos} clips + storyboard to ${r.path}`)});
 
@@ -535,7 +568,7 @@ function drawFields(){
       <label class="check" title="The scenes people will remember. They count as risky, so they get tested first."><input type="checkbox" data-f="key_scene" ${b.key_scene?'checked':''}> ★ Key scene (test it early)</label>
       ${b.risk&&b.risk.score>=2?`<div class="hint">⚠ ${b.risk.score>=3?'Risky':'A little risky'}: ${esc(b.risk.why.join('; '))}. Draft it first.</div>`:''}
       <label>Title</label><input data-f="title" value="${esc(b.title)}">
-      <label>What happens</label><textarea data-f="summary">${esc(b.summary)}</textarea>
+      <label>What happens</label><textarea data-f="summary">${esc(b.summary)}</textarea>${/high_level_description|compositional_deconstruction|bbox/i.test(b.summary||'')?'<div class="warn">This looks like an image prompt, not a description of what happens. It is left out of the video prompt. Replace it with two or three plain sentences.</div>':''}
       <div class="row"><div><label>Start of this clip</label><select data-f="link" ${i?'':'disabled'}><option value="new_shot" ${(b.link!=='continue'&&b.link!=='match')||!i?'selected':''}>New shot (references only)</option><option value="match" ${b.link==='match'&&i?'selected':''}>Match: fresh + guide</option><option value="continue" ${b.link==='continue'&&i?'selected':''}>Continue from previous last frame</option></select></div>
         <div><label>Location</label><input data-f="location" value="${esc(b.location)}"></div>
         <div><label>Clip length</label><select data-f="seconds"><option value="" ${b.seconds?'':'selected'}>Default (${P().clip_seconds} s)</option>${ST_SECS.map(v=>`<option value="${v}" ${+b.seconds===v?'selected':''}>${v} s</option>`).join('')}</select></div></div>
@@ -599,7 +632,7 @@ function drawMedia(){
   const i=P().beats.indexOf(b);
   const showVid=b.selected_video&&b._view!=='image';
   const busy=beatJobs(b.id);
-  const sig=JSON.stringify([P().start_from_stills,b.still_ok,b.id,showVid,b.selected_video,b.selected_image,b.images,b.videos.map(v=>v.file),b.link,b.refs,isStale(i),busy.map(j=>j.message),i&&P().beats[i-1].selected_video]);
+  const sig=JSON.stringify([P().start_from_stills,b.fixes,b.still_ok,b.id,showVid,b.selected_video,b.selected_image,b.images,b.videos.map(v=>v.file),b.link,b.refs,isStale(i),busy.map(j=>j.message),i&&P().beats[i-1].selected_video]);
   if($('#dMedia').dataset.sig===sig)return;
   $('#dMedia').dataset.sig=sig;
   const prev=i&&b.link==='continue'&&!ageJump(P().beats[i-1],b)&&!startsFromStill(P(),b)?P().beats[i-1]:null;
@@ -607,7 +640,7 @@ function drawMedia(){
   $('#dMedia').innerHTML=`
     <div class="stage">${showVid?`<video src="${media('videos',b.selected_video)}" controls></video>`:b.selected_image?`<img src="${media('images',b.selected_image)}">`:'No clip yet'}</div>
     <div class="takes">${b.images.map(f=>`<div class="take ${f===b.selected_image?'sel':''}" onclick="selImg('${f}')"><img src="${media('images',f)}"><button class="x" onclick="event.stopPropagation();delMedia('${f}')">×</button></div>`).join('')}
-      ${b.videos.map(v=>`<div class="take ${v.file===b.selected_video?'sel':''}" onclick="selVid('${v.file}')"><video src="${media('videos',v.file)}#t=0.1" muted preload="metadata"></video><em>${v.backend}${v.draft?' · draft':''}${v.test?' · test':''}</em><button class="x" onclick="event.stopPropagation();delMedia('${v.file}')">×</button></div>`).join('')}</div>
+      ${b.videos.map(v=>`<div class="take ${v.file===b.selected_video?'sel':''}" onclick="selVid('${v.file}')"><video src="${media('videos',v.file)}#t=0.1" muted preload="metadata"></video><em>${v.backend}${v.draft?' · draft':''}${v.test?' · test':''}${v.cloud?' · cloud':''}${v.enhanced?' · ×2':''}${v.short?' · ⚠ short':''}${(v.fixes||[]).length?' · fixed':''}</em><button class="x" onclick="event.stopPropagation();delMedia('${v.file}')">×</button></div>`).join('')}</div>
     ${isStale(i)?'<div class="warn">The previous scene now uses a different clip. Re-render this one so the join stays smooth.</div>':''}
     ${prev?`<div class="hint">Starts from the last frame of scene ${i}${prev.selected_video?'':' — render that first'}.</div>`:''}
     ${guide?`<div class="hint">Starts fresh from the references. The last frame of scene ${i} is added as a guide for place, positions and clothes${guide.selected_video?'':' — render that scene first'}.</div>`:''}
@@ -617,8 +650,19 @@ function drawMedia(){
     <div class="actions"><button class="b" title="Small and quick. Use it to check the shot before spending a full render." onclick="genVid('minimax',{draft:true})">⚡ Draft clip</button>
       <button class="b p" onclick="genVid('minimax')">🎬 Final clip (MiniMax)</button>
       ${selRec(b)&&selRec(b).draft&&selRec(b).backend==='minimax'?`<button class="b" title="Renders this exact shot again at full size with the same seed." onclick="genVid('minimax',{make_final:true})">✨ Make this draft final</button>`:''}</div>
+    ${selRec(b)&&selRec(b).backend==='minimax'?`<div class="fixbar"><b>What went wrong?</b>
+      <select id="fixSel"><option value="">Choose…</option>${Object.entries(FIXLABEL).map(([k,l])=>`<option value="${k}">${l}</option>`).join('')}</select>
+      <button class="b s" title="Adds the matching correction to this scene's prompt only (nothing else changes) and renders it again." onclick="fixClip()">Fix and render again</button>
+      <button class="b s" title="Makes the selected clip about twice as large with a smooth resize and a light sharpen. It is not an AI upscaler." onclick="enhanceClip()">⤢ Upscale ×2</button>
+      ${(b.fixes||[]).length?`<div class="hint">Corrections now in this scene's prompt: ${b.fixes.map(k=>FIXLABEL[k]||k).join(', ')} · <a href="#" onclick="clearFixes();return false">remove them</a></div>`:''}
+      ${selRec(b).short?`<div class="warn">This clip came out shorter than planned (${selRec(b).real_seconds} s of ${selRec(b).seconds} s). Render it again.</div>`:''}</div>`:''}
     ${busy.map(j=>`<div class="hint">⏳ ${esc(j.label)}: ${esc(j.message)}</div>`).join('')}`;
 }
+const FIXLABEL={face:'Face drifted',outfit:'Wrong outfit',positions:'Positions flipped',speech:'Extra speech'};
+const fixClip=guard(async()=>{const k=$('#fixSel').value;if(!k){toast2('Choose what went wrong first.');return}
+  await api(`/api/projects/${P().id}/beats/${S.open}/fix`,'POST',{problem:k});S.project=await api('/api/projects/'+P().id);toast2('Rendering this scene again with that correction.');pollJobs();drawMedia()});
+const clearFixes=guard(async()=>{S.project=await api(`/api/projects/${P().id}/beats/${S.open}/fix`,'POST',{clear:true});drawMedia();loadPrompt()});
+const enhanceClip=guard(async()=>{await api(`/api/projects/${P().id}/beats/${S.open}/enhance`,'POST',{});toast2('Upscaling…');pollJobs()});
 const selImg=guard(async f=>{const b=curBeat();S.project=await api(`/api/projects/${P().id}/beats/${b.id}`,'PATCH',{selected_image:f});curBeat()._view='image';drawMedia();renderBoardIf()});
 const selVid=guard(async f=>{const b=curBeat();S.project=await api(`/api/projects/${P().id}/beats/${b.id}`,'PATCH',{selected_video:f});drawMedia();renderBoardIf()});
 const delMedia=guard(async f=>{if(!confirm('Delete this file?'))return;S.project=await api(`/api/projects/${P().id}/beats/${S.open}/media`,'DELETE',{file:f});drawMedia();renderBoardIf()});
@@ -739,6 +783,21 @@ async function renderSetup(){
     <label class="check"><input id="c_review" type="checkbox" ${l.review?'checked':''}> Second pass: check positions, replies and Hindi grammar (better, but roughly doubles writing time)</label>
     <div class="actions"><button class="b p" onclick="saveConfig()">Save settings</button><button class="b" onclick="testWriter()">Save &amp; test writer</button><span id="testOut" class="hint"></span></div>
     <div class="hint">Keys are stored only on this PC, in data/config.json. Don’t share that file.</div></div>
+  <div class="card" data-acc="cloud"><h2>Cloud rendering <small>no strong PC needed: fal.ai makes the video, Ideogram makes the stills</small></h2>
+    <label class="check"><input id="k_video" type="checkbox" ${c.cloud.video?'checked':''}> Render video on fal.ai (MiniMax H3) instead of ComfyUI</label>
+    <label class="check"><input id="k_stills" type="checkbox" ${c.cloud.stills?'checked':''}> Make stills with the Ideogram API instead of ComfyUI</label>
+    <div class="row"><div><label>fal.ai key ${c.cloud.fal_key_set?'<span class="pill ok">saved</span>':''}</label><input id="k_fal" type="password" autocomplete="off" placeholder="${c.cloud.fal_key_set?'leave blank to keep':'paste your key'}"></div>
+      <div><label>Ideogram key ${c.cloud.ideogram_key_set?'<span class="pill ok">saved</span>':''}</label><input id="k_ideo" type="password" autocomplete="off" placeholder="${c.cloud.ideogram_key_set?'leave blank to keep':'paste your key'}"></div></div>
+    <div class="row"><div><label>Video model</label><select id="k_model" onchange="saveConfig().then(()=>renderSetup())">${Object.entries(c.cloud.models).map(([k,m])=>`<option value="${k}" ${c.cloud.video_model===k?'selected':''}>${esc(m.label)}</option>`).join('')}</select></div>
+      <div><label>Draft size</label><select id="k_draft">${c.cloud.models[c.cloud.video_model].resolutions.map(r=>`<option ${c.cloud.draft_res===r?'selected':''}>${r}</option>`).join('')}</select></div>
+      <div><label>Final size</label><select id="k_final">${c.cloud.models[c.cloud.video_model].resolutions.map(r=>`<option ${c.cloud.final_res===r?'selected':''}>${r}</option>`).join('')}</select></div>
+      <div><label>Shape</label><select id="k_aspect">${['16:9','9:16','1:1','4:3','3:4','21:9'].map(r=>`<option ${c.cloud.aspect===r?'selected':''}>${r}</option>`).join('')}</select></div></div>
+    <div class="row"><div><label>Ideogram speed</label><select id="k_speed">${['FLASH','TURBO','DEFAULT','QUALITY'].map(r=>`<option ${c.cloud.ideogram_speed===r?'selected':''}>${r}</option>`).join('')}</select></div>
+      <div><label>Spending cap, dollars (0 = none)</label><input id="k_cap" type="number" step="0.5" min="0" value="${c.cloud.cap}"></div>
+      <div><label>Counted so far</label><div>$${Number(c.cloud.spent).toFixed(2)} <button class="b s" onclick="resetSpent()">Reset</button></div></div></div>
+    <div class="hint">A run stops when the next clip would pass the cap. The total is this app’s own count of what it sent, not your provider’s bill. Prices were read from fal.ai and Ideogram on 17–18 Dec 2026: check them before you rely on the estimate. Keys stay on this PC, in data/config.json.</div>
+    <div class="hint">fal.ai has no first-frame input, so “Continue” and “Start from approved still” give the picture to the model as one more reference (the way Match does). It follows closely, but not to the exact frame. The Ideogram API takes one character photo, so only the first person in a scene is held to their photo. Check that the MiniMax H3 licence allows your region before you publish what you make.</div>
+    <div class="actions"><button class="b p" onclick="saveConfig().then(()=>renderSetup())">Save settings</button></div></div>
   <div class="card" data-acc="minimax"><h2>MiniMax video <small>reference-to-video workflow</small></h2><div id="mm">…</div></div>
   <div class="card" data-acc="comfy"><h2>ComfyUI &amp; film settings</h2>
     <div class="row"><div><label>ComfyUI URL</label><input id="c_curl" value="${esc(c.comfy.url)}"></div>
@@ -767,6 +826,8 @@ async function renderMinimax(){
     <div class="actions"><input type="file" accept=".json" id="u_mm" style="max-width:320px"><button class="b s" onclick="uploadMm()">Upload a different workflow (API format)</button></div>
     ${m.loras.map(x=>`<label class="check"><input type="checkbox" class="c_lora" value="${esc(x.node)}" ${s.skip_loras.includes(x.node)?'':'checked'}> Apply LoRA: ${esc(x.name)} (strength ${x.strength})</label>`).join('')}
     <label class="check"><input id="c_show" type="checkbox" ${s.show_frame_to_prompt?'checked':''}> Also give the last frame to the prompt as a picture (it is always pinned as frame 1)</label>
+    <div class="row"><div><label>Longest chain of clips that carry on from each other (0 = no limit)</label><input id="c_chain" type="number" min="0" max="20" value="${s.max_chain??2}"></div></div>
+    <div class="hint">After this many in a row, the next clip starts fresh (with the previous last frame as a guide) instead of carrying on, because softness and drift build up along a chain.</div>
     <div class="row"><div><label>Video width (0 = workflow’s own)</label><input id="c_mw" type="number" step="32" value="${s.width}"></div><div><label>Video height (0 = workflow’s own)</label><input id="c_mh" type="number" step="32" value="${s.height}"></div></div>
     <div class="row"><div><label>Draft width</label><input id="c_dw" type="number" step="32" value="${s.draft_width}"></div><div><label>Draft height</label><input id="c_dh" type="number" step="32" value="${s.draft_height}"></div></div>
     <div class="hint">Drafts render at this smaller size to check a shot quickly. 1344 × 768 is a good start for widescreen. Use Final clip when the shot is right.</div>
@@ -780,10 +841,12 @@ const saveConfig=guard(async()=>{
       ollama:{url:$('#c_ourl').value,model:$('#c_omodel').value.trim(),temperature:$('#c_otemp').value,num_ctx:$('#c_octx').value},
       openai:{url:$('#c_xurl').value,model:$('#c_xmodel').value.trim(),api_key:$('#c_xkey').value}},
     comfy:{url:$('#c_curl').value},film:{width:$('#c_w').value,height:$('#c_h').value,fps:$('#c_fps').value,ref_prefix:$('#c_pref').checked,image_model:$('#c_model').value,ph3_width:$('#c_pw').value,ph3_height:$('#c_ph').value,ideogram_width:$('#c_iw').value,ideogram_height:$('#c_ih').value,ideogram_boxes:$('#c_ibox').checked}};
-  if($('#c_show'))body.minimax={skip_loras:[...document.querySelectorAll('.c_lora')].filter(e=>!e.checked).map(e=>e.value),show_frame_to_prompt:$('#c_show').checked,width:+$('#c_mw').value,height:+$('#c_mh').value,draft_width:+$('#c_dw').value,draft_height:+$('#c_dh').value,timeline:$('#c_tl').checked};
+  if($('#k_video'))body.cloud={video:$('#k_video').checked,stills:$('#k_stills').checked,fal_key:$('#k_fal').value,ideogram_key:$('#k_ideo').value,video_model:$('#k_model').value,draft_res:$('#k_draft').value,final_res:$('#k_final').value,aspect:$('#k_aspect').value,ideogram_speed:$('#k_speed').value,cap:$('#k_cap').value};
+  if($('#c_show'))body.minimax={skip_loras:[...document.querySelectorAll('.c_lora')].filter(e=>!e.checked).map(e=>e.value),show_frame_to_prompt:$('#c_show').checked,width:+$('#c_mw').value,height:+$('#c_mh').value,draft_width:+$('#c_dw').value,draft_height:+$('#c_dh').value,timeline:$('#c_tl').checked,max_chain:+$('#c_chain').value};
   S.config=await api('/api/config','PUT',body);drawWriter();
-  for(const k of ['#c_gkey','#c_xkey'])if($(k)&&$(k).value){$(k).value='';$(k).placeholder='leave blank to keep'}
+  for(const k of ['#c_gkey','#c_xkey','#k_fal','#k_ideo'])if($(k)&&$(k).value){$(k).value='';$(k).placeholder='leave blank to keep'}
   toast2('Saved.')});
+const resetSpent=guard(async()=>{S.config=await api('/api/config','PUT',{cloud:{reset_spent:true}});renderSetup()});
 const testWriter=guard(async()=>{await saveConfig();$('#testOut').textContent='Asking the writer…';
   try{const r=await api('/api/writer/test','POST');$('#testOut').textContent=`${r.writer} → ${r.reply}`}catch(e){$('#testOut').textContent='';throw e}
   refreshStatus()});

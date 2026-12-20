@@ -1,6 +1,6 @@
-# Clapboard
+# Local Director
 
-Turn a story into a storyboard, stills and AI video clips with ComfyUI and a local LLM. Current version: **v7p**.
+Turn a story into a storyboard, stills and AI video clips with ComfyUI and a local LLM. Current version: **v7t**.
 
 Your story -> beats -> dialogue -> stills -> MiniMax H3 clips in ComfyUI -> one finished film.
 
@@ -149,6 +149,27 @@ Pinning the last frame of a clip as the next clip's first frame copies its softn
 - **Older projects with voice samples open again.** A voice sample saved in an older format no longer raises an error when the project loads; it is converted and saved back.
 - **If extra speech still appears:** render the scene once without that character's voice sample (a different, clearer sample usually fixes it), and change verbs like "explains" or "argues" in "What happens" to physical actions such as "stands", "looks" or "gestures".
 
+### Cloud rendering, no strong PC needed (v7q)
+Setup has a **Cloud rendering** card. Tick *Render video on fal.ai* to make the clips with MiniMax H3 (or H3 Max Turbo) on fal.ai instead of ComfyUI, and/or *Make stills with the Ideogram API*. Paste your keys (they stay in `data/config.json`), pick a draft size and a final size, and set a **spending cap** in dollars. The board then shows "about $X" for the scenes still to render, and a run stops when the next clip would pass the cap. The app counts what it sent; your provider's bill is the real total.
+- Prices were read from fal.ai and Ideogram on 17-18 Dec 2026 and are only an estimate. You can override any of them in `data/config.json` under `cloud.prices` (for example `"h3:2K": 0.13` or `"still": 0.06`).
+- fal.ai has no first-frame input. *Continue* and *Start from approved still* therefore give the picture to the model as one more reference, the way Match does. It follows closely, but not to the exact frame, and a cloud clip is never trimmed at the join.
+- The Ideogram API takes one character photo, so only the first person in a scene is held to their photo. The app's JSON image prompt is turned into plain sentences for the API.
+- Check the MiniMax H3 licence for your region before you publish what you make.
+- Tested against stand-in fal.ai and Ideogram services, not the live ones. If fal's file storage refuses an upload, the pictures are sent inside the request instead.
+
+### Cleaner clip prompts (v7q)
+The film's style text may no longer name a character or say what anyone wears (a sentence that does is dropped, so "the red of Maya's saree" can't end up in every scene), and a clip's description loses "Cut to ..." sentences and "now wearing ..." changes, because one clip is one continuous shot. The writer is told the same.
+
+### Quality and finishing tools (v7r)
+- **What went wrong?** Open a scene with a clip, pick *Face drifted*, *Wrong outfit*, *Positions flipped* or *Extra speech* and press *Fix and render again*. Only that scene's prompt gets the matching correction (face and outfit also make it start fresh from the references instead of carrying on from the last frame; extra speech also leaves out the voice samples). The correction stays on the scene until you press *remove them*. A "Important:" prompt line is added, so a hand-edited prompt (prompt override) ignores it.
+- **Chain limit** (Setup > MiniMax video, default 2): no more than two clips in a row carry on from the one before. The next one starts fresh with the previous last frame as a guide (Match), and the count starts again after it.
+- **Rendered length check:** each new clip's real length is compared with the planned seconds. A clip clearly shorter than planned gets a "⚠ short" tag and a warning in its scene.
+- **End every clip on the next scene's approved still** (Tools menu, off by default): the next still goes into the prompt as the final frame and as a reference picture. In ComfyUI it is also pinned as the last frame of the clip. That last-frame pin has only been tested on the graph the app builds (a second *Add Guide* node, frame -1), not in a real ComfyUI run. If your *MiniMax H3 Add Guide* node reads the frame number differently, leave this off.
+- **Join options** (Tools menu): a dip to black between clips (the film keeps its length, so subtitles stay in time) and a music file under the whole film: looped, lowered, ducked under speech and faded out at the end. The music plan itself is still written on the Music tab.
+- **Upscale x2** on a clip: a smooth resize with a light sharpen using ffmpeg. It is not an AI upscaler, and it makes no extra detail. Frame interpolation is not included: the join converts every clip to the film's frame rate, so it would change nothing in the film.
+- **Outfit photos** now show their clothing next to the letter, with warnings for two photos with the same letter, a letter missing from the costume list, and an outfit with no photo.
+- **"The writer chose:"** shows under the Visual style box when you left it empty. A "What happens" text that is really an image prompt gets a warning and is never used in the video prompt.
+
 ## Known limits
 - Image models do not always obey positions. Staging makes the prompts consistent, but if a still flips the people, use a place photo for that location and remake that still.
 - Voices stay the same only for people who have a voice sample (Story tab, under their photo). Without one, H3 invents the voice each time.
@@ -170,6 +191,10 @@ The red message says which service failed and why. The last raw reply is saved i
 4. Double-click `start.bat`.
 
 ## Changelog
+- **v7t** A cut-off Ollama reply is now checked: if the model is stuck repeating itself or filling the window with blank lines (a bigger context size cannot help that), the app asks again without Ollama's forced-JSON mode, and the message says what happened. The cut-off text is saved in `data/last_cut_off_reply.txt`.
+- **v7s** Fix for "Ollama ran out of room before finishing": the reply limit now fits what is left of the context window after the story and rules, and a cut-off plan is retried with fewer beats per call instead of failing. If the window is too small for the request, the message says to raise Context size in Setup > Writer (32768 if your card allows).
+- **v7r** What went wrong? fixes, chain limit, rendered-length check, end-on-next-still option, join fades and music bed, upscale x2, outfit label warnings, "The writer chose" line, image-prompt guard.
+- **v7q** *Cloud rendering* (fal.ai video, Ideogram stills, cost line on the board, spending cap) and cleaner clip prompts (no characters or clothes in the style text, no "Cut to" or "now wearing" inside one clip).
 - **v7p** *Start every clip from its approved still* (project switch) and a *Match* start (fresh clip, previous last frame only as a guide), to stop the softness that builds up when clips are chained. Speech fixes: only the project's language is spoken, dialogue lines get time slots and the prompt forbids other speech, and projects with an older voice-sample format load again.
 - **v7o** Draft and final clips (same seed), a risk score with ⚠ badges and *Test the riskiest first*, ★ Key scene, times inside the action for clips of 6 s or more, and an Avoid line (with a film-wide *Always avoid* box).
 - **v7n** Continuity notes get an **Add a shot to fix this** button (the writer plans one short bridging shot, only after you confirm) and an **Ignore** button. Notes remember their scenes by id, so the numbers stay right after shots are added.
