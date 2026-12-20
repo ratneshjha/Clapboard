@@ -13,7 +13,9 @@ import random
 import re
 import shutil
 import struct
+import socket
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -33,8 +35,33 @@ import ph3img
 import writer
 import staging
 
-BASE = Path(__file__).parent.resolve()
-DATA = BASE / "data"
+VERSION = "v7u"
+FROZEN = bool(getattr(sys, "frozen", False))  # True inside the installed Windows / Mac app
+BASE = Path(getattr(sys, "_MEIPASS", None) or Path(__file__).parent).resolve()  # the page, workflows and other bundled files
+
+
+def data_dir():
+    """Where projects, settings and API keys live.
+    CLAPBOARD_DATA wins. The installed app keeps them in the user's own folder (so an update never touches them),
+    unless a `data` folder sits next to the program (portable use). Running from source keeps `data` next to app.py."""
+    env = os.environ.get("CLAPBOARD_DATA", "").strip()
+    if env:
+        return Path(env).expanduser()
+    if not FROZEN:
+        return BASE / "data"
+    beside = Path(sys.executable).resolve().parent / "data"
+    if beside.is_dir():
+        return beside
+    if sys.platform == "win32":
+        root = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        root = Path.home() / "Library" / "Application Support"
+    else:
+        root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return root / "Clapboard" / "data"
+
+
+DATA = data_dir()
 PROJECTS = DATA / "projects"
 WORKFLOWS = DATA / "workflows"
 CONFIG_PATH = DATA / "config.json"
@@ -43,6 +70,8 @@ writer.TRUNC_FILE = DATA / "last_cut_off_reply.txt"
 DEFAULT_H3 = BASE / "default_workflows" / "video_minimax.json"
 for _p in (PROJECTS, WORKFLOWS):
     _p.mkdir(parents=True, exist_ok=True)
+if FROZEN and sys.stdout is None:  # a windowless build has no console: keep messages in a file instead of crashing
+    sys.stdout = sys.stderr = open(DATA / "clapboard.log", "a", encoding="utf-8", buffering=1)
 
 SLOTS = ["image", "image_ph3", "image_ideogram", "video_ltx", "video_minimax"]
 IMG_EXT = {".png", ".jpg", ".jpeg", ".webp"}
@@ -3059,6 +3088,8 @@ def api_open(pid):
     try:
         if os.name == "nt":
             os.startfile(str(target))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
         elif shutil.which("xdg-open"):
             subprocess.Popen(["xdg-open", str(target)])
     except Exception:
@@ -3156,6 +3187,69 @@ def api_mapping(slot):
 for _lane in LANES:
     threading.Thread(target=worker, args=(_lane,), daemon=True).start()
 
+@app.route("/api/ping")
+def api_ping():
+    return jsonify({"app": "clapboard", "version": VERSION})
+
+
+def _port_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        return s.connect_ex(("127.0.0.1", port)) != 0
+
+
+def _is_clapboard(port):
+    try:
+        return requests.get(f"http://127.0.0.1:{port}/api/ping", timeout=1.5).json().get("app") == "clapboard"
+    except Exception:
+        return False
+
+
+def selftest():
+    """`Clapboard.exe --selftest`: checks that the packaged files, ffmpeg and the data folder all work, then quits."""
+    problems = []
+    for rel in ("static/index.html", "default_workflows/video_minimax.json"):
+        if not (BASE / rel).is_file():
+            problems.append(f"missing bundled file: {rel}")
+    try:
+        r = subprocess.run([h3.ffmpeg_exe(), "-version"], capture_output=True, timeout=30)
+        if r.returncode:
+            problems.append("ffmpeg did not run")
+    except Exception as e:
+        problems.append(f"ffmpeg: {e}")
+    try:
+        t = DATA / ".selftest"
+        t.write_text("ok", "utf-8")
+        t.unlink()
+    except OSError as e:
+        problems.append(f"data folder is not writable: {e}")
+    print(f"Clapboard {VERSION} data folder: {DATA}")
+    print("SELFTEST OK" if not problems else "SELFTEST FAILED: " + "; ".join(problems))
+    raise SystemExit(1 if problems else 0)
+
+
+def main():
+    if "--selftest" in sys.argv:
+        selftest()
+    port = 7860
+    if not _port_free(port):
+        if _is_clapboard(port):  # already running: just show it again instead of starting a second copy
+            print(f"\n  Clapboard is already running at http://127.0.0.1:{port}\n")
+            if FROZEN or os.environ.get("CLAPBOARD_OPEN") == "1":
+                import webbrowser
+                webbrowser.open(f"http://127.0.0.1:{port}")
+            return
+        port = next((p for p in range(7861, 7900) if _port_free(p)), 0)  # something else uses 7860
+        if not port:
+            raise SystemExit("Ports 7860-7899 are all in use. Close other programs and try again.")
+    url = f"http://127.0.0.1:{port}"
+    print(f"\n  Clapboard {VERSION} running at {url}")
+    print(f"  Your projects and settings are in: {DATA}")
+    print("  Close this window to quit.\n")
+    if FROZEN or os.environ.get("CLAPBOARD_OPEN") == "1":  # start.bat opens the browser itself
+        import webbrowser
+        threading.Timer(1.5, lambda: webbrowser.open(url)).start()
+    app.run(host="127.0.0.1", port=port, threaded=True, debug=False)
+
+
 if __name__ == "__main__":
-    print("\n  Clapboard running at http://127.0.0.1:7860\n")
-    app.run(host="127.0.0.1", port=7860, threaded=True, debug=False)
+    main()

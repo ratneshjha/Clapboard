@@ -4,7 +4,7 @@
 
 Your story -> beats -> dialogue -> stills -> MiniMax H3 clips (ComfyUI or fal.ai) -> one finished film.
 
-![Storyboard tab](docs/storyboard.png)
+![Storyboard tab](docs/storyboard.webp)
 
 ## What it does
 - **Plans the film.** The writer reads your story and splits it into beats (scenes). In narrative mode it decides how many scenes the story needs; in timer mode you choose the length.
@@ -38,12 +38,19 @@ You can mix them, for example Ollama for writing and fal.ai for video. Cloud set
 - **A writer:** Ollama with a model, or an API key for Gemini or an NVIDIA / OpenAI-compatible service.
 
 ## Quick start
+**Windows installer (easiest).** Open **Releases**, download `ClapboardSetup-<version>.exe` and run it. No Python needed. Windows may show a blue "Windows protected your PC" screen because the installer is not signed: click **More info**, then **Run anyway**. Start Clapboard from the Start Menu. A small black window opens and your browser shows the app; close the black window to quit. Your projects, settings and API keys are kept in `%APPDATA%\Clapboard\data`, so updating or uninstalling never deletes them. To update, run the newer installer over the old one.
+
+*Coming from the zip version?* Copy your old `data` folder into `%APPDATA%\Clapboard\` (paste this in the File Explorer address bar to get there), so it becomes `%APPDATA%\Clapboard\data`.
+
+**Portable zip.** The release also has `Clapboard-<version>-windows-portable.zip`: unzip it anywhere and run `Clapboard.exe`. If a folder named `data` sits next to `Clapboard.exe`, the app uses it, so the whole thing can live on a USB drive.
+
+**From source on Windows.**
 1. Click the green **Code** button, then **Download ZIP**, and extract it. (Or download the zip from **Releases**.)
 2. Double-click `start.bat`. The first start creates a Python environment and installs a few small packages (needs internet). Your browser opens `http://127.0.0.1:7860`.
 3. Open the **Setup** tab: choose a writer, press **Save**, then **Test writer**. Set the ComfyUI URL and upload your workflows.
 4. Follow "Making a film" below.
 
-**Mac or Linux:** extract the zip, open a terminal in the folder and run:
+**Mac or Linux from source:** extract the zip, open a terminal in the folder and run:
 ```
 python3 -m venv .venv
 source .venv/bin/activate
@@ -52,7 +59,7 @@ python app.py
 ```
 Then open `http://127.0.0.1:7860` in your browser. Next time, run the second and fourth lines only.
 
-The app keeps your projects, settings and API keys in a `data` folder next to it. Never share or upload that folder.
+The app keeps your projects, settings and API keys in a `data` folder: next to the app when run from source, in `%APPDATA%\Clapboard\data` when installed. Never share or upload that folder.
 
 ## Writer (Setup tab)
 | Writer | What you need | Notes |
@@ -64,14 +71,14 @@ The app keeps your projects, settings and API keys in a `data` folder next to it
 Press **Save**, then **Test writer**. Do this before planning a film.
 
 The "Second pass" checkbox re-checks logic and Hindi. It is off by default because it roughly doubles writing time.
- ![Setup tab](docs/setup.png)
+
 ## Making a film
 1. **Story tab**: add a photo for every character and place. For a childhood photo use the same name and choose age
    "child". Write your story, choose the length, press the break-into-beats button.
-   ![Story tab](docs/front.png)
+   ![Story tab](docs/Story-Building.webp)
 2. **Storyboard tab**: scenes are written a few at a time. Open a scene and **click the characters and places** that
    should be in it (they are pre-selected by name and age). Keeping 2-4 per scene works best; 9 pictures is the limit.
-   ![Storyboard tab](docs/storyboard.png)
+   ![Storyboard tab](docs/storyboard.webp)
 3. Check the dialogue, tick **Approved** (or Approve all).
 4. Render **scenes 1 and 2 first** and watch them (as drafts if you like). Then **Render remaining** and **Join film**.
 
@@ -205,14 +212,18 @@ The red message says which service failed and why. The last raw reply is saved i
 - "rate limited / 429": the free limit is used up. Wait, or switch the Writer.
 - "model is thinking" for several minutes: use thinking level low (Gemini) or a smaller / non-thinking model.
 
+## Building the installer yourself
+The repository builds the Windows installer on GitHub, so you don't need a Windows PC for it. Open the **Actions** tab, choose **Build Windows installer** and press **Run workflow**, or push a tag such as `v7u` to also publish a release. The run builds with PyInstaller (`clapboard.spec`), checks that the program starts and answers (`Clapboard.exe --selftest` and a start-up check), builds `installer.iss` with Inno Setup, and attaches the installer and a portable zip. To build by hand on Windows: `pip install -r requirements.txt pyinstaller`, then `pyinstaller clapboard.spec --noconfirm`, then `ISCC installer.iss`. The `CLAPBOARD_DATA` environment variable points the app at another data folder.
+
 ## Updating
+With the Windows installer, just run the newer installer. For the zip version:
 1. Close the app.
 2. Copy your old folder (`clapboard`, or `local-director` if you downloaded it before the rename) somewhere safe (backup).
 3. Unzip the new files over the old folder. Keep your `data` folder - it holds your projects and settings.
 4. Double-click `start.bat`.
 
 ## Changelog
-- **v7u** The app is now called **Clapboard** (it was Local Director). Three fixes: changing the fade or volume in *Join options* no longer wipes the music file, so the film keeps its music; typing letters instead of a number there gives a clear message instead of a server error; and *Extra speech* and *Positions flipped* fixes keep the clip's seed, so only that problem changes (*Face drifted* and *Wrong outfit* still start fresh).
+- **v7u** The app is now called **Clapboard** (it was Local Director), with a **Windows installer** and a portable zip built by GitHub, a data folder in `%APPDATA%\Clapboard\data` for the installed app, a second launch that just reopens the running app, and a free-port fallback if 7860 is busy. Three fixes: changing the fade or volume in *Join options* no longer wipes the music file, so the film keeps its music; typing letters instead of a number there gives a clear message instead of a server error; and *Extra speech* and *Positions flipped* fixes keep the clip's seed, so only that problem changes (*Face drifted* and *Wrong outfit* still start fresh).
 - **v7t** A cut-off Ollama reply is now checked: if the model is stuck repeating itself or filling the window with blank lines (a bigger context size cannot help that), the app asks again without Ollama's forced-JSON mode, and the message says what happened. The cut-off text is saved in `data/last_cut_off_reply.txt`.
 - **v7s** Fix for "Ollama ran out of room before finishing": the reply limit now fits what is left of the context window after the story and rules, and a cut-off plan is retried with fewer beats per call instead of failing. If the window is too small for the request, the message says to raise Context size in Setup > Writer (32768 if your card allows).
 - **v7r** What went wrong? fixes, chain limit, rendered-length check, end-on-next-still option, join fades and music bed, upscale x2, outfit label warnings, "The writer chose" line, image-prompt guard.
