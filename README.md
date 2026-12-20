@@ -1,4 +1,4 @@
-# Local Director
+# Clapboard
 
 Turn a story into a storyboard, stills and AI video clips with ComfyUI and a local LLM. Current version: **v7p**.
 
