@@ -1,8 +1,8 @@
-# Local Director
+# Clapboard
 
-Turn a story into a storyboard, stills and AI video clips with ComfyUI and a local LLM. Current version: **v7t**.
+*Formerly Local Director.* Turn a story into a storyboard, stills and AI video clips, on your own PC or with cloud services. Current version: **v7u**.
 
-Your story -> beats -> dialogue -> stills -> MiniMax H3 clips in ComfyUI -> one finished film.
+Your story -> beats -> dialogue -> stills -> MiniMax H3 clips (ComfyUI or fal.ai) -> one finished film.
 
 ![Storyboard tab](docs/storyboard.webp)
 
@@ -18,18 +18,39 @@ Your story -> beats -> dialogue -> stills -> MiniMax H3 clips in ComfyUI -> one 
 - **Keeps voices and finishes the film.** Voice samples keep each person's voice, subtitles come out as an `.srt`, and **Export for editor** hands the clips, an EDL and a shot list to DaVinci Resolve.
 - You can upload your own start image for any clip.
 
-Everything runs on your own PC. The writer can be Ollama (offline), Gemini, or any NVIDIA / OpenAI-compatible service.
+Clapboard itself is a small app that runs on your computer and opens in your browser. The writer can be Ollama (offline), Gemini, or any NVIDIA / OpenAI-compatible service. The pictures and video are made either by **ComfyUI on your own PC** or by **cloud services** (fal.ai for video, Ideogram for stills), so a strong graphics card is optional.
+
+## Choose your setup
+| | On your own PC | Cloud (no strong PC needed) |
+|---|---|---|
+| **Writer** | Ollama, or Gemini | Gemini (free tier), or an NVIDIA / OpenAI-compatible API |
+| **Video clips** | ComfyUI with a MiniMax H3 workflow | fal.ai key (MiniMax H3 or H3 Max Turbo) |
+| **Stills** (optional) | ComfyUI with a Qwen, P-H3 or Ideogram workflow | Ideogram API key |
+| **You pay** | Electricity and a graphics card with plenty of memory | Per clip and per still; a spending cap in Setup stops a run before it goes over |
+| **Good for** | Many clips, full control, no bills | A laptop, a Mac, or trying it before you invest in a PC |
+
+You can mix them, for example Ollama for writing and fal.ai for video. Cloud setup is in "Cloud rendering" below.
 
 ## What you need
-- A Windows PC with Python 3 installed (tick "Add Python to PATH" when you install it).
-- ComfyUI, running (default `http://127.0.0.1:8188`), with the workflows you want to use: a MiniMax H3 video workflow, and a Qwen, P-H3 or Ideogram image workflow for stills.
-- A writer: Ollama with a model, or an API key for Gemini or an NVIDIA / OpenAI-compatible service.
+- **Windows:** Python 3 installed (tick "Add Python to PATH" when you install it). `start.bat` does the rest.
+- **Mac and Linux:** Python 3 too, but there is no start script yet and the author has only tested on Windows. The steps are in "Quick start". Without a strong graphics card, use the cloud setup.
+- **Own PC setup:** ComfyUI, running (default `http://127.0.0.1:8188`), with a MiniMax H3 video workflow and, for stills, a Qwen, P-H3 or Ideogram image workflow.
+- **A writer:** Ollama with a model, or an API key for Gemini or an NVIDIA / OpenAI-compatible service.
 
 ## Quick start
 1. Click the green **Code** button, then **Download ZIP**, and extract it. (Or download the zip from **Releases**.)
 2. Double-click `start.bat`. The first start creates a Python environment and installs a few small packages (needs internet). Your browser opens `http://127.0.0.1:7860`.
 3. Open the **Setup** tab: choose a writer, press **Save**, then **Test writer**. Set the ComfyUI URL and upload your workflows.
 4. Follow "Making a film" below.
+
+**Mac or Linux:** extract the zip, open a terminal in the folder and run:
+```
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python app.py
+```
+Then open `http://127.0.0.1:7860` in your browser. Next time, run the second and fourth lines only.
 
 The app keeps your projects, settings and API keys in a `data` folder next to it. Never share or upload that folder.
 
@@ -177,7 +198,7 @@ The film's style text may no longer name a character or say what anyone wears (a
 - Drafts only change the picture size, not the number of sampling steps. If a final looks different from its draft, render it again.
 - Faces and clothes can drift over long "continue" chains; use a new shot every few scenes.
 - Long films are planned in chunks, so planning takes several writer calls. A small Ollama context size can cut a plan short; raise "Context size" in Setup (for example 32768) for long stories.
-- Tested with stand-in services and the author's own ComfyUI workflows. Your workflows may need their fields mapped in Setup.
+- Cloud rendering has only been tested against stand-in fal.ai and Ideogram services, not the live ones, and the app has only been run on Windows. Tested with the author's own ComfyUI workflows. Your workflows may need their fields mapped in Setup.
 
 ## If writing fails
 The red message says which service failed and why. The last raw reply is saved in `data/last_reply.txt`.
@@ -186,11 +207,12 @@ The red message says which service failed and why. The last raw reply is saved i
 
 ## Updating
 1. Close the app.
-2. Copy your old `local-director` folder somewhere safe (backup).
+2. Copy your old folder (`clapboard`, or `local-director` if you downloaded it before the rename) somewhere safe (backup).
 3. Unzip the new files over the old folder. Keep your `data` folder - it holds your projects and settings.
 4. Double-click `start.bat`.
 
 ## Changelog
+- **v7u** The app is now called **Clapboard** (it was Local Director). Three fixes: changing the fade or volume in *Join options* no longer wipes the music file, so the film keeps its music; typing letters instead of a number there gives a clear message instead of a server error; and *Extra speech* and *Positions flipped* fixes keep the clip's seed, so only that problem changes (*Face drifted* and *Wrong outfit* still start fresh).
 - **v7t** A cut-off Ollama reply is now checked: if the model is stuck repeating itself or filling the window with blank lines (a bigger context size cannot help that), the app asks again without Ollama's forced-JSON mode, and the message says what happened. The cut-off text is saved in `data/last_cut_off_reply.txt`.
 - **v7s** Fix for "Ollama ran out of room before finishing": the reply limit now fits what is left of the context window after the story and rules, and a cut-off plan is retried with fewer beats per call instead of failing. If the window is too small for the request, the message says to raise Context size in Setup > Writer (32768 if your card allows).
 - **v7r** What went wrong? fixes, chain limit, rendered-length check, end-on-next-still option, join fades and music bed, upscale x2, outfit label warnings, "The writer chose" line, image-prompt guard.
