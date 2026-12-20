@@ -1,5 +1,5 @@
 """
-Local Director - your story -> beats + Hindi dialogue -> MiniMax H3 clips in ComfyUI -> one film.
+Clapboard (formerly Local Director) - your story -> beats + Hindi dialogue -> MiniMax H3 clips in ComfyUI -> one film.
 The app runs on your PC; the writer can be Gemini (cloud) or a local model.
 Start with start.bat (Windows) or `python app.py`.
 """
@@ -3157,5 +3157,5 @@ for _lane in LANES:
     threading.Thread(target=worker, args=(_lane,), daemon=True).start()
 
 if __name__ == "__main__":
-    print("\n  Local Director running at http://127.0.0.1:7860\n")
+    print("\n  Clapboard running at http://127.0.0.1:7860\n")
     app.run(host="127.0.0.1", port=7860, threaded=True, debug=False)
