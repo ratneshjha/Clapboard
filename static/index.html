@@ -269,6 +269,7 @@ function drawWriter(){
   $('#writerSel').innerHTML=[['gemini','Gemini · '+l.gemini.model],['ollama','Ollama · '+l.ollama.model],['openai','Other API · '+l.openai.model]]
     .map(([v,t])=>`<option value="${v}" ${l.writer===v?'selected':''}>${esc(t)}</option>`).join('');
 }
+function llamaPreset(){$('#c_writer').value='openai';$('#c_xurl').value='http://127.0.0.1:8080/v1';if(!$('#c_xmodel').value||$('#c_xmodel').value.includes('nemotron'))$('#c_xmodel').value='local'}
 $('#writerSel').onchange=guard(async e=>{S.config=await api('/api/config','PUT',{llm:{writer:e.target.value}});await refreshStatus();if(S.tab==='setup')renderSetup()});
 async function loadProjects(){
   S.projects=await api('/api/projects');
@@ -452,10 +453,16 @@ function beatJobs(bid){return S.jobs.filter(j=>j.bid===bid&&(j.status==='queued'
 const mmVideos=b=>b.videos.filter(v=>v.backend==='minimax');
 const startsFromStill=(p,b)=>!!(p.start_from_stills&&b.selected_image&&b.still_ok);
 function isStale(i){
-  const b=P().beats[i];if(i===0||b.link!=='continue'||!b.selected_video||ageJump(P().beats[i-1],b)||startsFromStill(P(),b))return false;
+  const b=P().beats[i];if(i===0||(b.link!=='continue'&&b.link!=='match')||!b.selected_video||ageJump(P().beats[i-1],b)||startsFromStill(P(),b))return false;
   const v=b.videos.find(x=>x.file===b.selected_video);
   const pv=P().beats[i-1],pr=pv.videos.find(x=>x.file===pv.selected_video);
-  return !!(v&&v.backend==='minimax'&&v.continued_from!==pv.selected_video&&!(pr&&pr.enhanced_of&&v.continued_from===pr.enhanced_of));
+  const src=b.link==='match'?v&&v.matched_from:v&&v.continued_from;
+  return !!(v&&v.backend==='minimax'&&src&&src!==pv.selected_video&&!(pr&&pr.enhanced_of&&src===pr.enhanced_of));
+}
+function isStillStale(i){
+  const b=P().beats[i];if(!i||!b.selected_image||!b.still_from)return false;
+  const from=b.still_from[b.selected_image];if(!from)return false;
+  const pv=P().beats[i-1];return !!pv.selected_image&&pv.selected_image!==from;
 }
 async function showCloudLine(){
   const el=document.getElementById('cloudline');if(!el||!S.project)return;
@@ -507,7 +514,7 @@ function renderBoardInner(){
     const bj=beatJobs(b.id);
     const thumb=b.selected_video?`<video src="${media('videos',b.selected_video)}#t=0.1" muted preload="metadata" style="width:100%;height:100%;object-fit:cover"></video>`:b.selected_image?`<img src="${media('images',b.selected_image)}" loading="lazy">`:(b.action||b.legacy_prompt?'not rendered yet':'no script yet');
     return `<div class="scene ${S.open===b.id?'open':''}" onclick="openBeat('${b.id}')"><div class="thumb">${thumb}
-      <span class="num">${i+1}${b.link==='continue'&&i&&!startsFromStill(p,b)?' ↳':b.link==='match'&&i?' ≈':''}${startsFromStill(p,b)?' 🖼':''}</span><div class="badges">${bj.length?`<span class="badge run">⏳ ${esc(bj[0].kind)}</span>`:''}${isStale(i)?'<span class="badge w">previous changed</span>':''}${b.approved?'<span class="badge ok">✓ approved</span>':''}${b.still_ok?'<span class="badge ok">still ✓</span>':''}${b.videos.length?`<span class="badge v">🎬 ${b.videos.length}</span>`:''}${selRec(b)&&selRec(b).draft?'<span class="badge w" title="The chosen clip is a small draft">⚡ draft</span>':''}${b.risk&&b.risk.score>=3&&!b.videos.length?`<span class="badge w" title="${esc(b.risk.why.join('; '))}">⚠ risky</span>`:''}</div></div>
+      <span class="num">${i+1}${b.link==='continue'&&i&&!startsFromStill(p,b)?' ↳':b.link==='match'&&i?' ≈':''}${startsFromStill(p,b)?' 🖼':''}</span><div class="badges">${bj.length?`<span class="badge run">⏳ ${esc(bj[0].kind)}</span>`:''}${isStale(i)?'<span class="badge w">previous changed</span>':''}${isStillStale(i)?'<span class="badge w" title="This still was made from an older still of the scene before it">still: previous changed</span>':''}${b.approved?'<span class="badge ok">✓ approved</span>':''}${b.still_ok?'<span class="badge ok">still ✓</span>':''}${b.videos.length?`<span class="badge v">🎬 ${b.videos.length}</span>`:''}${selRec(b)&&selRec(b).draft?'<span class="badge w" title="The chosen clip is a small draft">⚡ draft</span>':''}${b.risk&&b.risk.score>=3&&!b.videos.length?`<span class="badge w" title="${esc(b.risk.why.join('; '))}">⚠ risky</span>`:''}</div></div>
       <div class="t"><b>${esc(b.title)}</b><div class="tags">${tagChips(b)}</div><span>${esc(b.dialogue||b.summary)}</span></div></div>`}).join('')}</div>`;
 }
 const rewriteImages=guard(async()=>{if(!confirm('Rewrite the image prompt of every scene for the image model chosen in Setup? Dialogue, video prompts and the camera stay as they are.'))return;await api(`/api/projects/${P().id}/rewrite-images`,'POST');pollJobs()});
@@ -594,6 +601,7 @@ function drawFields(){
       <details id="sBox" ontoggle="if(this.open)loadStill()"><summary>Exactly what the still image model receives (${imgModelName()})</summary><div id="sPics" class="hint"></div><pre class="prompt" id="sPrompt" style="white-space:pre-wrap">…</pre><button class="b s" onclick="loadStill()">↻ Refresh</button></details>
       <label>LTX video prompt</label><textarea data-f="video_prompt">${esc(b.video_prompt)}</textarea>
       <label class="check"><input type="checkbox" data-f="still_follow" ${i&&b.still_follow!==false?'checked':''} ${i?'':'disabled'}> Still follows the previous scene’s still (untick when the place or time changes)</label>
+      <div class="hint" style="margin:-2px 0 6px 24px">Ticked: the look matches the scene before, but colours can pile up and faces can drift. Unticked: made from your reference photos only. To switch it off for every scene, use Setup &rsaquo; Stills.</div>
       <label class="check"><input type="checkbox" data-f="use_still" ${b.use_still?'checked':''}> For a new shot, open the MiniMax clip on the selected still</label>
       <div class="actions"><button class="b s" onclick="genImg(1)">Generate still</button><button class="b s" onclick="genImg(4)">×4 takes</button><button class="b s" onclick="$('#upImg').click()">⬆ Upload my own start image</button><input type="file" id="upImg" accept="image/png,image/jpeg,image/webp" style="display:none" onchange="uploadImg(this)"><button class="b s" onclick="stillsFrom()">Redo stills from this scene onward</button><button class="b s" onclick="genVid('ltx')">LTX video from still</button></div>
 </details></div></details>
@@ -642,6 +650,7 @@ function drawMedia(){
     <div class="takes">${b.images.map(f=>`<div class="take ${f===b.selected_image?'sel':''}" onclick="selImg('${f}')"><img src="${media('images',f)}"><button class="x" onclick="event.stopPropagation();delMedia('${f}')">×</button></div>`).join('')}
       ${b.videos.map(v=>`<div class="take ${v.file===b.selected_video?'sel':''}" onclick="selVid('${v.file}')"><video src="${media('videos',v.file)}#t=0.1" muted preload="metadata"></video><em>${v.backend}${v.draft?' · draft':''}${v.test?' · test':''}${v.cloud?' · cloud':''}${v.enhanced?' · ×2':''}${v.short?' · ⚠ short':''}${(v.fixes||[]).length?' · fixed':''}</em><button class="x" onclick="event.stopPropagation();delMedia('${v.file}')">×</button></div>`).join('')}</div>
     ${isStale(i)?'<div class="warn">The previous scene now uses a different clip. Re-render this one so the join stays smooth.</div>':''}
+    ${isStillStale(i)?'<div class="warn">This still was made from an older still of the previous scene. Make this still again if the look should follow the new one.</div>':''}
     ${prev?`<div class="hint">Starts from the last frame of scene ${i}${prev.selected_video?'':' — render that first'}.</div>`:''}
     ${guide?`<div class="hint">Starts fresh from the references. The last frame of scene ${i} is added as a guide for place, positions and clothes${guide.selected_video?'':' — render that scene first'}.</div>`:''}
     ${startsFromStill(P(),b)?'<div class="hint">🖼 Starts from this scene’s approved still (the project switch is on).</div>':''}
@@ -769,7 +778,7 @@ async function renderSetup(){
   const l=c.llm,g=l.gemini,o=l.ollama,x=l.openai;
   $('#main').innerHTML=`
   <div class="card" data-acc="writer"><h2>Writer <small>breaks the story into beats and writes Hindi dialogue + prompts</small></h2>
-    <label>Active writer</label><select id="c_writer">${[['gemini','Gemini (cloud, free tier)'],['ollama','Ollama (on your PC)'],['openai','Other OpenAI-compatible API (e.g. NVIDIA)']].map(([v,t])=>`<option value="${v}" ${l.writer===v?'selected':''}>${t}</option>`).join('')}</select>
+    <label>Active writer</label><select id="c_writer">${[['gemini','Gemini (cloud, free tier)'],['ollama','Ollama (on your PC)'],['openai','Other OpenAI-compatible API (NVIDIA, llama.cpp, LM Studio...)']].map(([v,t])=>`<option value="${v}" ${l.writer===v?'selected':''}>${t}</option>`).join('')}</select>
     <div class="row"><div><label>Gemini API key ${g.key_set?'<span class="pill ok">saved</span>':''}</label><input id="c_gkey" type="password" autocomplete="off" placeholder="${g.key_set?'leave blank to keep':'paste your key'}"></div>
       <div><label>Gemini model</label><input id="c_gmodel" value="${esc(g.model)}"></div>
       <div><label>Thinking level</label><select id="c_gthink">${['low','medium','high'].map(v=>`<option ${g.thinking===v?'selected':''}>${v}</option>`).join('')}</select></div></div>
@@ -780,6 +789,7 @@ async function renderSetup(){
     <div class="row"><div><label>Other API URL</label><input id="c_xurl" value="${esc(x.url)}"></div>
       <div><label>Model</label><input id="c_xmodel" value="${esc(x.model)}"></div>
       <div><label>API key ${x.key_set?'<span class="pill ok">saved</span>':''}</label><input id="c_xkey" type="password" autocomplete="off" placeholder="${x.key_set?'leave blank to keep':''}"></div></div>
+    <div class="hint">Using llama.cpp, LM Studio or another local server? <a href="#" onclick="llamaPreset();return false">Fill in llama.cpp</a> (URL http://127.0.0.1:8080/v1, no key needed). The server sets its own context size when it starts (llama.cpp: <code>-c 32768</code>), so the Context size box above does not apply to it.</div>
     <label class="check"><input id="c_review" type="checkbox" ${l.review?'checked':''}> Second pass: check positions, replies and Hindi grammar (better, but roughly doubles writing time)</label>
     <div class="actions"><button class="b p" onclick="saveConfig()">Save settings</button><button class="b" onclick="testWriter()">Save &amp; test writer</button><span id="testOut" class="hint"></span></div>
     <div class="hint">Keys are stored only on this PC, in data/config.json. Don’t share that file.</div></div>
@@ -814,6 +824,9 @@ async function renderSetup(){
     <label class="check"><input id="c_ibox" type="checkbox" ${c.film.ideogram_boxes?'checked':''}> Ideogram: let the writer also place each person and object with layout boxes (bbox). Off = the model chooses positions.</label>
     <div class="hint">Ideogram reads the image prompt as JSON (description, style, background, one element per person and object). It has no reference photos, so each character’s <b>Look</b> text in the cast is what keeps their face and clothes the same from scene to scene. Fill it in for every character. Upload your Ideogram image workflow below.</div>
     <label class="check"><input id="c_pref" type="checkbox" ${c.film.ref_prefix?'checked':''}> Stills: tell the image model which reference is which</label>
+    <label class="check"><input id="c_chain" type="checkbox" ${c.film.still_chain!==false?'checked':''}> Stills: each still looks at the previous scene’s still. Untick to make every still from the reference photos only (stops colours piling up scene after scene, and the clothes and faces come straight from your photos).</label>
+    <label class="check"><input id="c_chh" type="checkbox" ${c.film.chain_headshots?'checked':''}> Chained stills: send the headshots again for people already in the previous still (fewer wrong faces in close-ups, uses more picture slots).</label>
+    <label class="check"><input id="c_pf" type="checkbox" ${c.film.place_first!==false?'checked':''}> Stills from references only: put the place photo first, so the people are put into that place.</label>
     <div class="actions"><button class="b p" onclick="saveConfig()">Save settings</button><button class="b" onclick="saveConfig().then(()=>refreshStatus().then(renderSetup))">Save &amp; test connections</button></div></div>
   <div class="card" data-acc="wfs"><h2>Optional workflows <small>only for the image model you picked, and LTX</small></h2><div id="wfs"></div></div>`;
   await renderMinimax();
@@ -840,7 +853,7 @@ const saveConfig=guard(async()=>{
       gemini:{api_key:$('#c_gkey').value,model:$('#c_gmodel').value.trim(),thinking:$('#c_gthink').value},
       ollama:{url:$('#c_ourl').value,model:$('#c_omodel').value.trim(),temperature:$('#c_otemp').value,num_ctx:$('#c_octx').value},
       openai:{url:$('#c_xurl').value,model:$('#c_xmodel').value.trim(),api_key:$('#c_xkey').value}},
-    comfy:{url:$('#c_curl').value},film:{width:$('#c_w').value,height:$('#c_h').value,fps:$('#c_fps').value,ref_prefix:$('#c_pref').checked,image_model:$('#c_model').value,ph3_width:$('#c_pw').value,ph3_height:$('#c_ph').value,ideogram_width:$('#c_iw').value,ideogram_height:$('#c_ih').value,ideogram_boxes:$('#c_ibox').checked}};
+    comfy:{url:$('#c_curl').value},film:{width:$('#c_w').value,height:$('#c_h').value,fps:$('#c_fps').value,ref_prefix:$('#c_pref').checked,still_chain:$('#c_chain').checked,chain_headshots:$('#c_chh').checked,place_first:$('#c_pf').checked,image_model:$('#c_model').value,ph3_width:$('#c_pw').value,ph3_height:$('#c_ph').value,ideogram_width:$('#c_iw').value,ideogram_height:$('#c_ih').value,ideogram_boxes:$('#c_ibox').checked}};
   if($('#k_video'))body.cloud={video:$('#k_video').checked,stills:$('#k_stills').checked,fal_key:$('#k_fal').value,ideogram_key:$('#k_ideo').value,video_model:$('#k_model').value,draft_res:$('#k_draft').value,final_res:$('#k_final').value,aspect:$('#k_aspect').value,ideogram_speed:$('#k_speed').value,cap:$('#k_cap').value};
   if($('#c_show'))body.minimax={skip_loras:[...document.querySelectorAll('.c_lora')].filter(e=>!e.checked).map(e=>e.value),show_frame_to_prompt:$('#c_show').checked,width:+$('#c_mw').value,height:+$('#c_mh').value,draft_width:+$('#c_dw').value,draft_height:+$('#c_dh').value,timeline:$('#c_tl').checked,max_chain:+$('#c_chain').value};
   S.config=await api('/api/config','PUT',body);drawWriter();

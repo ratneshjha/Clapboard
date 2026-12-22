@@ -355,7 +355,7 @@ FIXES = {  # "What went wrong?": key -> (label, sentence added to this scene's p
     "face": ("Face drifted", "Keep every face exactly as in the reference photos: the same facial structure, skin tone and hair in every frame.", True, False),
     "outfit": ("Wrong outfit", "Each person wears exactly the clothes described and shown in the reference pictures in every frame: nothing is added, removed or changed.", True, False),
     "positions": ("Positions flipped", "Keep the positions fixed: who stands or sits on which side stays the same in every frame; nobody swaps places and nothing is mirrored.", False, False),
-    "speech": ("Extra speech", "Only the lines given above are spoken, each once, by the person named. No other words, no murmuring, no repeated lines, no speech in any other language; every other mouth stays closed.", False, True),
+    "speech": ("Extra speech", "Only the lines given above are spoken, each once, by the person named. No other words, no murmuring, no repeated lines, no speech in any other language; every other mouth stays closed.", True, True),
 }
 
 
@@ -534,7 +534,7 @@ def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, t
                      f"at the times given. Before {first_start:.1f}s, between the lines and from {last_end:.1f}s to the end "
                      f"nobody says anything: no extra words, murmurs, humming or invented dialogue, and lips stay closed.")
     else:
-        parts.append("Nobody speaks.")
+        parts.append("Nobody speaks in this clip: every mouth stays closed, with no lip movement and no voices; only room sound and natural ambience.")
     if end_picture:
         parts.append(f" The shot ends on <Picture {end_picture}>.")
     parts.append(" " + avoid_line(proj, beat))

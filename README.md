@@ -1,6 +1,6 @@
 # Clapboard
 
-*Formerly Local Director.* Turn a story into a storyboard, stills and AI video clips, on your own PC or with cloud services. Current version: **v7u**.
+*Formerly Local Director.* Turn a story into a storyboard, stills and AI video clips, on your own PC or with cloud services. Current version: **v7v**.
 
 Your story -> beats -> dialogue -> stills -> MiniMax H3 clips (ComfyUI or fal.ai) -> one finished film.
 
@@ -213,7 +213,7 @@ The red message says which service failed and why. The last raw reply is saved i
 - "model is thinking" for several minutes: use thinking level low (Gemini) or a smaller / non-thinking model.
 
 ## Building the installer yourself
-The repository builds the Windows installer on GitHub, so you don't need a Windows PC for it. Open the **Actions** tab, choose **Build Windows installer** and press **Run workflow**, or push a tag such as `v7u` to also publish a release. The run builds with PyInstaller (`clapboard.spec`), checks that the program starts and answers (`Clapboard.exe --selftest` and a start-up check), builds `installer.iss` with Inno Setup, and attaches the installer and a portable zip. To build by hand on Windows: `pip install -r requirements.txt pyinstaller`, then `pyinstaller clapboard.spec --noconfirm`, then `ISCC installer.iss`. The `CLAPBOARD_DATA` environment variable points the app at another data folder.
+The repository builds the Windows installer on GitHub, so you don't need a Windows PC for it. Open the **Actions** tab, choose **Build Windows installer** and press **Run workflow**, or push a tag such as `v7v` to also publish a release. The run builds with PyInstaller (`clapboard.spec`), checks that the program starts and answers (`Clapboard.exe --selftest` and a start-up check), builds `installer.iss` with Inno Setup, and attaches the installer and a portable zip. To build on your own Windows PC instead, double-click `build-windows.bat` (it needs Python, and Inno Setup 6 for the installer). The program ends up in `dist\Clapboard` and the installer in `installer_out`. The `CLAPBOARD_DATA` environment variable points the app at another data folder.
 
 ## Updating
 With the Windows installer, just run the newer installer. For the zip version:
@@ -223,6 +223,7 @@ With the Windows installer, just run the newer installer. For the zip version:
 4. Double-click `start.bat`.
 
 ## Changelog
+- **v7v** Fixes from beta testing. Setup has a new switch, *Stills: each still looks at the previous scene's still*; untick it to make every still from the reference photos only (this cures the over-bright, HDR-looking second still), and there is a matching per-scene tick plus an option to send the headshots again on chained stills. The **Place** photo now goes first and is no longer dropped when the picture slots are full, and the prompt says the people stand inside that place, lit by its light. Stills built on an older version of the previous still, and clips continued from an older clip, get a **previous changed** badge. The *Extra speech* fix now starts a fresh seed (the same seed brought the extra speech back), and no-dialogue clips say that every mouth stays closed. **llama.cpp / LM Studio** can be used as the writer: *Setup > Writer > Fill in llama.cpp*, and the length message now says to raise the context on the server. These changes are tested with stand-in services, not yet with real Qwen or H3.
 - **v7u** The app is now called **Clapboard** (it was Local Director), with a **Windows installer** and a portable zip built by GitHub, a data folder in `%APPDATA%\Clapboard\data` for the installed app, a second launch that just reopens the running app, and a free-port fallback if 7860 is busy. Three fixes: changing the fade or volume in *Join options* no longer wipes the music file, so the film keeps its music; typing letters instead of a number there gives a clear message instead of a server error; and *Extra speech* and *Positions flipped* fixes keep the clip's seed, so only that problem changes (*Face drifted* and *Wrong outfit* still start fresh).
 - **v7t** A cut-off Ollama reply is now checked: if the model is stuck repeating itself or filling the window with blank lines (a bigger context size cannot help that), the app asks again without Ollama's forced-JSON mode, and the message says what happened. The cut-off text is saved in `data/last_cut_off_reply.txt`.
 - **v7s** Fix for "Ollama ran out of room before finishing": the reply limit now fits what is left of the context window after the story and rules, and a cut-off plan is retried with fewer beats per call instead of failing. If the window is too small for the request, the message says to raise Context size in Setup > Writer (32768 if your card allows).

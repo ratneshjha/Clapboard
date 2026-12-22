@@ -156,7 +156,9 @@ def _finish(text, finish, thought, name):
         else:
             msg = (f"{name} ran out of room before finishing ({len(text):,} characters written)"
                    + (" (it spent it on thinking)" if thought and len(text) < 500 else "") + "."
-                   + (" Raise Context size in Setup > Writer (32768 if your graphics card allows)." if name == "Ollama" else ""))
+                   + (" Raise Context size in Setup > Writer (32768 if your graphics card allows)." if name == "Ollama" else "")
+                   + (" The context size is set when the server starts, not here. Restart it with a bigger one"
+                      " (llama.cpp: -c 32768, LM Studio: Context Length)." if name == "Your local server" else ""))
         if TRUNC_FILE:
             try:
                 TRUNC_FILE.write_text(text, "utf-8")
@@ -246,7 +248,8 @@ def chat(llm, system, user, json_mode=True, notify=None, cancelled=None):
         url += "/v1"
     body = {"model": o["model"], "messages": msgs, "temperature": o["temperature"], "max_tokens": 16384,
             "stream": True}
-    name = "NVIDIA" if "nvidia" in url else "the writer API"
+    local = any(h in url for h in ("127.0.0.1", "localhost", "0.0.0.0", "192.168.", "10.0."))
+    name = "NVIDIA" if "nvidia" in url else ("Your local server" if local else "the writer API")
     if "nemotron" in o["model"].lower():
         body["reasoning_effort"] = "none"  # long reasoning is slow and breaks JSON
     headers = {"Authorization": "Bearer " + (o.get("api_key") or "none")}
