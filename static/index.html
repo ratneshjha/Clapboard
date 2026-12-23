@@ -206,6 +206,28 @@ a.b{display:inline-block;text-decoration:none;color:var(--text);border:1px solid
 .libitem,.item{background:var(--panel2);border-color:var(--line)}
 .warn{background:#2a2110;border-color:#6b5420}
 @media(max-width:900px){.dgrid{grid-template-columns:1fr;overflow:auto}.dleft,.dright{overflow:visible}header{flex-wrap:wrap;height:auto;padding:8px 14px}}
+
+/* v7w: scene panel docks beside the storyboard; grouped menus */
+:root{--dw:min(760px,52vw)}
+#drawer{width:var(--dw)!important;box-shadow:-12px 0 30px #0009;transition:width .18s}
+body.dopen main{padding-right:calc(var(--dw) + 30px);max-width:none;margin:0;transition:padding .18s}
+#drawer.dmin .dtitle h2,#drawer.dmin .dtitle .tags,#drawer.dmin .dtools>button:not(.dsz):not(.x){display:none}
+#drawer.dmin>*:not(.dhd){display:none}
+#drawer.dmin .dhd{flex-direction:column;padding:10px 4px;gap:10px;border-bottom:0;align-items:center}
+#drawer.dmin .dtools{flex-direction:column}
+#drawer.dmin .dsz{padding:6px 4px;font-size:12px}
+@media(max-width:900px){body.dopen main{padding-right:26px}#drawer{width:97vw!important}}
+.menu .pop{max-height:calc(100vh - 140px);overflow:auto;min-width:330px}
+.menu .pop .grp{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);padding:10px 12px 0;font-weight:700}
+.menu .pop .gh{font-size:12px;color:var(--muted,#8a93a6);padding:0 12px 4px}
+#fsDlg{background:var(--panel2);color:var(--text);border:1px solid var(--line2);border-radius:14px;padding:20px 22px;max-width:560px;width:92vw}
+#fsDlg::backdrop{background:#000a}
+#fsDlg h3{margin:0 0 4px}#fsDlg fieldset{border:1px solid var(--line);border-radius:10px;margin:12px 0;padding:10px 12px}
+#fsDlg legend{padding:0 6px;font-weight:600}
+#fsDlg label.r{display:block;padding:5px 0;cursor:pointer}#fsDlg label.r small{display:block;color:var(--muted,#8a93a6);margin-left:22px}
+#fsDlg label.r input{width:auto!important;display:inline-block!important;margin:0 8px 0 0!important;padding:0!important;vertical-align:middle;box-shadow:none}#fsDlg label.r{margin:0!important;text-transform:none;font-size:14px;color:var(--text)}#fsDlg .row label{margin:0}#fsDlg .row input{width:80px}
+#fsDlg .row{display:flex;gap:10px;align-items:center;margin-top:8px;flex-wrap:wrap}
+#fsDlg .acts{display:flex;gap:8px;justify-content:flex-end;margin-top:14px}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 .bodies{border-top:1px solid var(--line);margin-top:4px;padding-top:6px}
 .bimgs{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0}
@@ -483,30 +505,34 @@ function renderBoardInner(){
     <span id="cloudline" class="hint"></span>
     <button class="b" onclick="addScene()">+ Scene</button>
     <details class="menu"><summary class="b">Tools ▾</summary><div class="pop">
+      <div class="grp">Plan the film</div><div class="gh">Run these once the scenes are written.</div>
       <button onclick="stagingPlan()">🎬 Plan positions and shots${mv?' again':''}</button>
       <button title="A second look: the writer reads each written scene and its neighbours and picks size, angle, type, camera move and length. Shots you set by hand are left alone." onclick="directorPass(true)">🎥 Director pass: choose the camera for each scene</button>
+      <button title="A script supervisor read: finds clothes, props, light, time and screen-side jumps between shots, with a fix for each." onclick="continuityCheck()">🔎 Check continuity</button>
+      <hr><div class="grp">Fix the writing</div><div class="gh">When scenes are missing text or the prompts need redoing.</div>
+      ${unwritten?`<button onclick="writeMissing()">✍ Write missing scripts (${unwritten})</button>`:''}
       <button title="Rewrites only the image prompts, in the style of the image model chosen in Setup." onclick="rewriteImages()">↻ Rewrite image prompts for ${imgModelName()}</button>
       <button onclick="splitSpeech()">✂ Split long dialogue into more scenes</button>
-      <button title="A script supervisor read: finds clothes, props, light, time and screen-side jumps between shots, with a fix for each." onclick="continuityCheck()">🔎 Check continuity</button>
-      ${unwritten?`<button onclick="writeMissing()">✍ Write missing scripts (${unwritten})</button>`:''}
-      <hr><button onclick="nextStill()">▶ Make the next still (one at a time, you approve each)</button>
+      <hr><div class="grp">Make stills</div><div class="gh">Pictures to approve before the clips are rendered.</div>
+      <button onclick="nextStill()">▶ Make the next still (one at a time, you approve each)</button>
       <button onclick="imagesAll()">🖼 Make stills for scenes without one</button>
-      <button onclick="refsOnly()">All scenes: start from references only</button>
-      <button title="Every scene starts fresh and sharp from the references. The previous clip's last frame is only a guide for place, positions and clothes." onclick="matchAll()">All scenes: Match start (fresh, last frame as guide)</button>
-      <button title="When a scene has an approved still, its clip opens on that still instead of the previous clip's last frame. Sharper, and the stills already follow each other." onclick="toggleStillStart()">${p.start_from_stills?'✓':'○'} Start every clip from its approved still (${p.beats.filter(b=>startsFromStill({start_from_stills:true},b)).length} ready)</button>
-      <button title="Each clip ends on the next scene's approved still, so the clips meet at a known picture (needs the next still approved). With fal.ai the still goes in as a reference; in ComfyUI it is also pinned as the last frame." onclick="togglePinNext()">${p.pin_next_still?'✓':'○'} End every clip on the next scene's approved still</button>
-      <button title="Dip to black between clips, and a music file laid under the whole film (lowered, ducked under speech, faded out)." onclick="cutOptions()">🎞 Join options: fades and music${(p.cut&&(p.cut.fade||p.cut.music))?' ✓':''}</button>
-      <hr><button onclick="exportAll()">Save storyboard files to a folder</button>
+      <hr><div class="grp">Film settings</div><div class="gh">How each clip starts and ends, fades and music.</div>
+      <button onclick="filmSettings()">⚙ Start and end of clips, fades, music…${(p.start_from_stills||p.pin_next_still||(p.cut&&(p.cut.fade||p.cut.music)))?' ✓':''}</button>
+      <hr><div class="grp">More</div>
+      <button onclick="exportAll()">Save storyboard files to a folder</button>
       <button title="Writes an .srt timed from your clips, optionally translated, and adds it to the joined film." onclick="makeSubs()">💬 Make subtitles (.srt)</button>
       ${subLinks(p)}
       ${p.editor_export?`<a href="/editor-export/${p.id}">⬇ Download the last editor export (${esc(p.editor_export.created)})</a>`:''}
     </div></details>
-    <button class="b" onclick="approveAll()">✓ Approve all</button>
-    <button class="b" onclick="editorExport()">⬇ Export for editor</button>
-    <button class="b" onclick="joinFilm()">Join film</button>
-    ${riskyLeft(p)?`<button class="b" title="The scenes most likely to go wrong (many people, hands and objects, hard camera moves, key scenes) are drafted first, each on its own, so you learn early whether the model can do them." onclick="testRisky()">🧪 Test the ${riskyLeft(p)} riskiest first</button>`:''}
+    <details class="menu"><summary class="b">Finish ▾</summary><div class="pop">
+      <div class="gh" style="padding-top:8px">When the scenes are ready.</div>
+      <button onclick="approveAll()">✓ Approve all</button>
+      ${riskyLeft(p)?`<button title="The scenes most likely to go wrong (many people, hands and objects, hard camera moves, key scenes) are drafted first, each on its own, so you learn early whether the model can do them." onclick="testRisky()">🧪 Test the ${riskyLeft(p)} riskiest first</button>`:''}
+      ${draftsOn(p)?`<button title="Re-renders every scene whose chosen clip is a draft at full size, in order, with the same seed." onclick="renderFinals()">✨ Make ${draftsOn(p)} draft${draftsOn(p)>1?'s':''} final</button>`:''}
+      <button onclick="joinFilm()">🎞 Join film</button>
+      <button onclick="editorExport()">⬇ Export for editor</button>
+    </div></details>
     <button class="b" title="Small, quick clips to check the story, timing and staging. Cheap to throw away." onclick="renderRemaining(true)">⚡ Draft remaining</button>
-    ${draftsOn(p)?`<button class="b" title="Re-renders every scene whose chosen clip is a draft at full size, in order, with the same seed." onclick="renderFinals()">✨ Make ${draftsOn(p)} draft${draftsOn(p)>1?'s':''} final</button>`:''}
     <button class="b p" onclick="renderRemaining(false)">🎬 Render remaining (final)</button></div>
   ${p.film?`<div class="card" data-acc="film"><h2>Finished film <small>${p.film.clips} clips · ${esc(p.film.created)}</small></h2><video controls style="width:100%;max-height:60vh;background:#000" src="/film/${p.id}?t=${encodeURIComponent(p.film.created)}"></video><div class="actions"><a class="b" style="color:var(--accent)" href="/film/${p.id}" download="${esc(p.id)}.mp4">Download film.mp4</a>${subLinks(p).replace(/<a /g,'<a class="b" style="color:var(--accent)" ')}</div></div>`:''}
   ${contCard(p)}
@@ -534,6 +560,48 @@ const stillsFrom=guard(async()=>{const n=P().beats.length-P().beats.indexOf(curB
 const refsOnly=guard(async()=>{if(!confirm('Set every scene to start from references only (no previous last frame)?'))return;S.project=await api(`/api/projects/${P().id}/link-all`,'POST',{mode:'new_shot'});renderBoard()});
 const matchAll=guard(async()=>{if(!confirm('Set every scene to start fresh from the references, with the previous last frame only as a guide?'))return;S.project=await api(`/api/projects/${P().id}/link-all`,'POST',{mode:'match'});renderBoard()});
 const togglePinNext=guard(async()=>{const on=!P().pin_next_still;S.project=await api('/api/projects/'+P().id,'PATCH',{pin_next_still:on});toast2(on?'Clips now end on the next scene’s approved still. Re-render the scenes you want to change.':'Clips no longer end on the next still.');renderBoardIf()});
+const filmSettings=guard(async()=>{
+  const p=P(),c=p.cut||{},bs=p.beats;
+  const cur=p.start_from_stills?'still':bs.length&&bs.every(b=>b.link==='match')?'match':bs.length&&bs.every(b=>b.link==='new_shot')?'refs':'';
+  let d=document.getElementById('fsDlg');if(d)d.remove();
+  d=document.createElement('dialog');d.id='fsDlg';
+  const nStill=bs.filter(b=>startsFromStill({start_from_stills:true},b)).length;
+  d.innerHTML=`<h3>Film settings</h3><div class="hint">These apply to the whole film. Nothing changes until you press Save.</div>
+  <fieldset><legend>How each clip starts</legend>
+   <label class="r"><input type="radio" name="fs_start" value="refs" ${cur==='refs'?'checked':''}> Start from references only<small>Every scene starts fresh from the character and place pictures. No previous last frame.</small></label>
+   <label class="r"><input type="radio" name="fs_start" value="match" ${cur==='match'?'checked':''}> Match start<small>Fresh and sharp from the references; the previous clip's last frame is only a guide for place, positions and clothes.</small></label>
+   <label class="r"><input type="radio" name="fs_start" value="still" ${cur==='still'?'checked':''}> Start from the approved still<small>A scene with an approved still opens on that still (${nStill} ready now). The others keep their own start.</small></label>
+   ${cur?'':'<div class="hint">Right now the scenes are set one by one (mixed). Pick one to set them all, or leave it as it is.</div>'}
+  </fieldset>
+  <fieldset><legend>How each clip ends</legend>
+   <label class="r"><input type="checkbox" id="fs_pin" ${p.pin_next_still?'checked':''}> End on the next scene's approved still<small>The clips then meet at a known picture (the next still must be approved). With fal.ai the still goes in as a reference; in ComfyUI it is also pinned as the last frame.</small></label>
+  </fieldset>
+  <fieldset><legend>Joining the film</legend>
+   <div class="row"><label for="fs_fade">Dip to black between clips (seconds, 0 = hard cuts)</label><input id="fs_fade" type="number" min="0" max="3" step="0.1" value="${c.fade||0}" style="width:80px"></div>
+   <div class="row"><b>Music:</b> <span id="fs_mname">${c.music?esc(c.music):'none'}</span> <button class="b s" type="button" id="fs_mpick">${c.music?'Change…':'Choose a file…'}</button>${c.music?'<button class="b s" type="button" id="fs_mdel">Remove</button>':''}</div>
+   <div class="row"><label for="fs_db">Music volume (dB, -18 is quiet, 0 is full)</label><input id="fs_db" type="number" min="-40" max="0" step="1" value="${c.music_db??-18}" style="width:80px"></div>
+  </fieldset>
+  <div class="acts"><button class="b" type="button" id="fs_cancel">Cancel</button><button class="b p" type="button" id="fs_save">Save</button></div>`;
+  document.body.appendChild(d);d.showModal();
+  let musicFile=null,musicDel=false;
+  d.querySelector('#fs_cancel').onclick=()=>d.close();
+  d.querySelector('#fs_mpick').onclick=()=>{const i=document.createElement('input');i.type='file';i.accept='audio/*';i.onchange=()=>{if(i.files[0]){musicFile=i.files[0];musicDel=false;d.querySelector('#fs_mname').textContent=musicFile.name+' (will be added)'}};i.click()};
+  const md=d.querySelector('#fs_mdel');if(md)md.onclick=()=>{musicDel=true;musicFile=null;d.querySelector('#fs_mname').textContent='will be removed'};
+  d.querySelector('#fs_save').onclick=guard(async()=>{
+    const pid=P().id,mode=(d.querySelector('input[name=fs_start]:checked')||{}).value;
+    try{
+      if(mode==='refs'||mode==='match'){S.project=await api(`/api/projects/${pid}/link-all`,'POST',{mode:mode==='refs'?'new_shot':'match'});S.project=await api('/api/projects/'+pid,'PATCH',{start_from_stills:false})}
+      else if(mode==='still'){S.project=await api('/api/projects/'+pid,'PATCH',{start_from_stills:true})}
+      if(musicDel)S.project=await api(`/api/projects/${pid}/music-file`,'DELETE');
+      if(musicFile){const fd=new FormData();fd.append('file',musicFile);S.project=await api(`/api/projects/${pid}/music-file`,'POST',fd)}
+      const cut={fade:+d.querySelector('#fs_fade').value||0};
+      if(P().cut&&P().cut.music)cut.music_db=+d.querySelector('#fs_db').value;
+      S.project=await api('/api/projects/'+pid,'PATCH',{pin_next_still:d.querySelector('#fs_pin').checked,cut});
+      d.close();toast2('Saved. Re-render the scenes you want to change, then press Join film.');renderBoardIf();if(S.open)drawMedia();
+    }catch(e){toast2(e.message||String(e))}
+  });
+  d.addEventListener('close',()=>d.remove());
+});
 const cutOptions=guard(async()=>{const c=P().cut||{};
   const f=prompt('Dip to black between clips, in seconds (0 = hard cuts, e.g. 0.5):',c.fade||0);if(f===null)return;
   let body={fade:+f||0};
@@ -546,8 +614,13 @@ const toggleStillStart=guard(async()=>{const on=!P().start_from_stills;S.project
 const exportAll=guard(async()=>{const r=await api(`/api/projects/${P().id}/export`,'POST');await api(`/api/projects/${P().id}/open-folder`,'POST',{export:true});toast2(`Exported ${r.videos} clips + storyboard to ${r.path}`)});
 
 /* ---------- SCENE DRAWER ---------- */
-function openBeat(id){S.open=id;$('#drawer').classList.add('open');drawFields();drawMedia();document.querySelectorAll('.scene').forEach(el=>el.classList.toggle('open',el.getAttribute('onclick')===`openBeat('${id}')`))}
-function closeDrawer(){S.open=null;$('#drawer').classList.remove('open');document.querySelectorAll('.scene.open').forEach(el=>el.classList.remove('open'))}
+const DSIZES={wide:'min(1100px,70vw)',mid:'min(760px,52vw)',min:'64px'};
+function applyDrawer(){const z=DSIZES[S.dsize]?S.dsize:'mid';S.dsize=z;document.documentElement.style.setProperty('--dw',DSIZES[z]);$('#drawer').classList.toggle('dmin',z==='min');document.body.classList.toggle('dopen',!!S.open)}
+function cycleDrawer(){const o=['mid','wide','min'];S.dsize=o[(o.indexOf(S.dsize||'mid')+1)%3];try{localStorage.setItem('cb_dsize',S.dsize)}catch(e){}applyDrawer();drawFields()}
+try{S.dsize=localStorage.getItem('cb_dsize')||'mid'}catch(e){S.dsize='mid'}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&S.open&&!(document.activeElement&&document.activeElement.matches('input,textarea,select')))closeDrawer()});
+function openBeat(id){if(S.dsize==='min'){S.dsize='mid';try{localStorage.setItem('cb_dsize','mid')}catch(e){}}S.open=id;$('#drawer').classList.add('open');applyDrawer();drawFields();drawMedia();document.querySelectorAll('.scene').forEach(el=>el.classList.toggle('open',el.getAttribute('onclick')===`openBeat('${id}')`))}
+function closeDrawer(){S.open=null;$('#drawer').classList.remove('open');document.body.classList.remove('dopen');document.querySelectorAll('.scene.open').forEach(el=>el.classList.remove('open'))}
 const imgModelName=()=>({ph3:'P-H3',ideogram:'Ideogram'}[S.config&&S.config.film&&S.config.film.image_model]||'Qwen');
 const loadStill=guard(async()=>{const id=S.open;if(!id||!$('#sPrompt'))return;const r=await api(`/api/projects/${P().id}/beats/${id}/still-prompt`);if(S.open===id&&$('#sPrompt')){$('#sPrompt').textContent=r.prompt||r.problem||'';$('#sPics').innerHTML=(r.pictures?r.pictures.map((n,k)=>`Picture ${k+1}: <b>${esc(n)}</b>`).join(' · ')||'No pictures: text only.':'')+(r.warnings||[]).map(w=>`<div class="warn">${esc(w)}</div>`).join('')}});
 const curBeat=()=>P()&&P().beats.find(b=>b.id===S.open);
@@ -560,7 +633,7 @@ function drawFields(){
     <div class="dtools"><button class="b s" title="Move earlier" onclick="moveBeat('up')">↑</button><button class="b s" title="Move later" onclick="moveBeat('down')">↓</button>
     <button class="b s" title="Write this scene's script again from its summary" onclick="rewritePrompts()">↻ Rewrite</button>
     <button class="b s" title="A new shot right after this one, same place, people and positions" onclick="addShot()">+ Shot after</button>
-    <button class="b s" onclick="delBeat()">Delete</button><button class="x" onclick="closeDrawer()" title="Close">✕</button></div></div>
+    <button class="b s" onclick="delBeat()">Delete</button><button class="b s dsz" onclick="cycleDrawer()" title="Change the panel size: medium, wide, or a thin strip so you can see the whole storyboard">${({wide:'◧ Wide',mid:'◨ Medium',min:'▶ Open'})[S.dsize||'mid']}</button><button class="x" onclick="closeDrawer()" title="Close (Esc)">✕</button></div></div>
   <div class="dgrid">
    <div class="dleft"><div id="dMedia"></div>
     <label>Characters &amp; places in this clip. Click to select</label><div class="chips" id="dRefs"></div>

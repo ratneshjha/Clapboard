@@ -524,7 +524,8 @@ def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, t
     if beat.get("location"):
         parts.append(f"Setting: {beat['location'].rstrip('.')}. ")
     if beat.get("wardrobe"):
-        parts.append(f"{tagged(re.sub(r'\\bnow\\s+(?=wearing|dressed)', '', beat['wardrobe'], flags=re.I)).rstrip('.')}. ")
+        wardrobe_text = re.sub(r'\bnow\s+(?=wearing|dressed)', '', beat['wardrobe'], flags=re.I)
+        parts.append(f"{tagged(wardrobe_text).rstrip('.')}. ")
     parts.append((timed_action(action, clip_seconds(proj, beat)) if timeline else action.rstrip(".") + ". "))
     if beat.get("camera"):
         parts.append(f"{tagged(single_clip(beat['camera'])).rstrip('.')}. ")
