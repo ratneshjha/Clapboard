@@ -93,6 +93,13 @@ def expand_ref(r):
     return out
 
 
+def clothes_beat(proj, beat):
+    """With costume planning unticked, written clothing is not sent to the models: the photos decide."""
+    if proj.get("use_costumes", True) or not beat.get("wardrobe"):
+        return beat
+    return {**beat, "wardrobe": ""}
+
+
 def pick_body(proj, beat, r):
     """File name of the full-length (outfit) photo of this person that matches the outfit chosen for the scene, or ''."""
     bodies = r.get("bodies") or []
@@ -399,6 +406,7 @@ def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, t
 
     members: the ticked references in the order their pictures are connected (<Picture 1>, <Picture 2>...).
     """
+    beat = clothes_beat(proj, beat)
     files = member_files(members)
     people = [c for c in members if c.get("kind") != "place"]
     firsts = [c["name"].split()[0].lower() for c in people if c["name"].split()]
@@ -433,6 +441,10 @@ def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, t
                         f"skin tone and hair from <Picture {pic}> are retained exactly"
                         + (f", and the complete outfit from <Picture {body}> (every garment, accessory, colour and shade, "
                            f"including any dupatta, scarf or jacket) is worn exactly as shown." if body else "."))
+            if not body and not beat.get("wardrobe"):  # nothing else says what they wear, so clothes get swapped
+                source = frame_picture if continued and frame_picture else pic
+                keep[-1] += (f" <Subject {i + 1}> wears their own clothes as seen on them in <Picture {source}>"
+                             + (", never the clothes of another subject." if len(people) > 1 else "."))
     if continued and frame_picture:
         defs.append(f"<Picture {frame_picture}> is the first frame of [Shot 1], the final frame of the previous clip.")
         keep.append(f"<Picture {frame_picture}> ([Shot 1] first frame): fully_preserved - composition, positions, "

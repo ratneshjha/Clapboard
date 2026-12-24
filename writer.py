@@ -16,7 +16,7 @@ BATCH = {"gemini": 5, "openai": 3, "ollama": 2}
 DEFAULT_LLM = {
     "writer": "gemini",  # "gemini" | "ollama" | "openai"
     "gemini": {"model": "gemini-4-hydrogen", "api_key": "", "thinking": "low", "base": GEMINI_BASE},
-    "ollama": {"url": "http://127.0.0.1:11434", "model": "director", "temperature": 0.7, "num_ctx": 16384},
+    "ollama": {"url": "http://127.0.0.1:11434", "model": "director", "temperature": 0.7, "num_ctx": 16384, "reasoning": ""},
     "openai": {"url": "https://integrate.api.nvidia.com/v1", "model": "nvidia/nemotron-3-ultra-550b-a55b",
                "api_key": "", "temperature": 0.7},
     "review": False,
@@ -225,13 +225,21 @@ def chat(llm, system, user, json_mode=True, notify=None, cancelled=None):
         if room < 1500:
             raise Truncated(f"Ollama's context size ({ctx:,}) is too small for this request (about {est:,} tokens just to read it). "
                             f"Raise Context size in Setup > Writer, for example to {max(32768, ctx * 2):,}.")
-        body = {"model": o["model"], "messages": msgs, "stream": True, "think": False, "keep_alive": "10m",
+        body = {"model": o["model"], "messages": msgs, "stream": True, "think": (o.get("reasoning") if o.get("reasoning") in ("low", "medium", "high") else False), "keep_alive": "10m",
                 "options": {"temperature": o["temperature"], "num_ctx": ctx, "num_predict": max(1500, min(28672, room - 256)),
                             "repeat_penalty": 1.05}}
         if json_mode:
             body["format"] = "json"
         url = o["url"].rstrip("/") + "/api/chat"
-        out = _stream(url, body, {}, "Ollama", _ollama_line, 600, notify, cancelled)
+        def ask():
+            try:
+                return _stream(url, body, {}, "Ollama", _ollama_line, 600, notify, cancelled)
+            except HttpError as e:  # a model that cannot think refuses the "think" setting: ask again without it
+                if e.status == 400 and "think" in str(e).lower() and "think" in body:
+                    body.pop("think", None)
+                    return _stream(url, body, {}, "Ollama", _ollama_line, 600, notify, cancelled)
+                raise
+        out = ask()
         try:
             return _finish(*out, "Ollama")
         except Truncated as e:
@@ -240,7 +248,7 @@ def chat(llm, system, user, json_mode=True, notify=None, cancelled=None):
             if notify:  # forced-JSON mode makes some models loop: ask once more without it, the reply is parsed anyway
                 notify("Ollama got stuck. Asking again without forced JSON...")
             body.pop("format", None)
-            out = _stream(url, body, {}, "Ollama", _ollama_line, 600, notify, cancelled)
+            out = ask()
             return _finish(*out, "Ollama")
     o = llm["openai"]
     url = o["url"].rstrip("/")
@@ -642,7 +650,7 @@ def parse_costumes(text):
 
 def costume_block(proj):
     c = proj.get("costumes") or {}
-    if not c and not proj.get("use_costumes", True):
+    if not proj.get("use_costumes", True):
         return ("\nCLOTHES COME FROM THE PHOTOS: the cast's reference photos show what each person wears. Do NOT invent or "
                 "describe clothes anywhere: leave every beat's \"wardrobe\" and \"outfits\" empty and write no garments in "
                 "the action or the image prompt.\n")

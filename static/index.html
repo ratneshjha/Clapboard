@@ -207,6 +207,9 @@ a.b{display:inline-block;text-decoration:none;color:var(--text);border:1px solid
 .warn{background:#2a2110;border-color:#6b5420}
 @media(max-width:900px){.dgrid{grid-template-columns:1fr;overflow:auto}.dleft,.dright{overflow:visible}header{flex-wrap:wrap;height:auto;padding:8px 14px}}
 
+/* v7x */
+.locrow{display:flex;gap:14px;align-items:flex-start;margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:10px;background:#0c0f15}
+.locrow .actions{display:flex;gap:8px;flex-wrap:wrap}
 /* v7w: scene panel docks beside the storyboard; grouped menus */
 :root{--dw:min(760px,52vw)}
 #drawer{width:var(--dw)!important;box-shadow:-12px 0 30px #0009;transition:width .18s}
@@ -346,6 +349,7 @@ function renderStory(){
   </div>
   </div><div class="col">
   ${refsCard()}
+  ${locationsCard()}
   <div class="card" data-acc="costumes"><h2>Costumes <small>what each character wears, decided once and copied word for word into every scene</small></h2>
     <textarea id="f_cost" style="min-height:130px" placeholder="Maya&#10;A: orange cotton kurta, beige salwar, loose braid&#10;B: white floral top, pink dupatta, jeans&#10;Raj&#10;A: grey crew-neck t-shirt, loose trousers">${esc(costText(p.costumes))}</textarea>
     <div class="hint">One name per block, then one line per outfit (A, B, C). The writer picks the outfit letter for each scene, and changes it only when the story gives a reason. Edit freely: scenes are updated when you click away.</div>
@@ -437,6 +441,41 @@ function bodiesBox(r){
 }
 const addBody=guard(async(rid,inp)=>{const f=inp.files[0];if(!f)return;const fd=new FormData();fd.append('file',f);fd.append('outfit',$('#bo_'+rid).value);S.project=await api(`/api/projects/${P().id}/refs/${rid}/body`,'POST',fd);renderStory();toast2('Full-length photo added. Scenes that wear this outfit now use it for the clothes.')});
 const delBody=guard(async(rid,fn)=>{S.project=await api(`/api/projects/${P().id}/refs/${rid}/body/${fn}`,'DELETE');renderStory()});
+
+/* v7x: every location the writer used, with the scenes that use it */
+const locKey=t=>String(t||'').split(/[,(]| - | – /)[0].toLowerCase().split(/\s+/).filter(Boolean).join(' ');
+function locationGroups(p){
+  const g={};
+  p.beats.forEach((b,i)=>{const k=locKey(b.location);if(!k)return;const o=g[k]=g[k]||{key:k,name:'',scenes:[],variants:new Set()};
+    if(!o.name)o.name=String(b.location).split(/[,(]| - | – /)[0].trim();o.scenes.push(i+1);o.variants.add(String(b.location).trim())});
+  return Object.values(g).map(o=>{const sets=p.sets||{};const sk=Object.keys(sets).find(k=>locKey(k)===o.key);
+    const ref=(p.refs||[]).find(r=>r.kind==='place'&&o.scenes.length&&[...o.variants].some(v=>{const l=v.toLowerCase(),n=r.name.toLowerCase();return n&&(l.includes(n)||n.includes(l))}));
+    return {...o,variants:[...o.variants],set:sk?sets[sk]:'',ref}});
+}
+function locationPrompt(p,o){
+  const style=(p.style_pref||p.style_bible||'').split(/(?<=[.!?])\s+/).slice(0,2).join(' ');
+  const times=o.variants.filter(v=>v.toLowerCase()!==o.name.toLowerCase());
+  return `Empty ${o.name}, no people in the frame. ${o.set?o.set.replace(/\.$/,'')+'. ':''}${times.length?'It is shown in these conditions in the film: '+times.join('; ')+'. ':''}${style?style.replace(/\s+/g,' ')+' ':''}Wide establishing shot, photorealistic, natural lighting, 16:9.`.replace(/\s+/g,' ').trim();
+}
+function locationsCard(){
+  const p=P(),g=locationGroups(p);
+  if(!g.length)return '';
+  const done=g.filter(o=>o.ref).length;
+  return `<div class="card" data-acc="locs"><h2>Locations used <small>${g.length} place${g.length>1?'s':''}, ${done} with a photo. A place photo is picked up by every scene that uses it</small></h2>
+  <div class="hint">Make one picture for each place, then add it here. Name matching is automatic, so you do not need to tick it scene by scene.</div>
+  ${g.map((o,i)=>`<div class="locrow">
+    ${o.ref?`<img src="${media('refs',o.ref.file)}" style="width:96px;height:54px;object-fit:cover;border-radius:6px">`:`<div style="width:96px;height:54px;border:1px dashed var(--line2);border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:11px" class="mute">no photo</div>`}
+    <div style="flex:1;min-width:0"><b>${esc(o.name)}</b> <span class="mute">scene${o.scenes.length>1?'s':''} ${o.scenes.join(', ')}${o.variants.length>1?' · '+esc(o.variants.join(' / ')):''}</span>
+      ${o.ref&&o.ref.name.toLowerCase()!==o.name.toLowerCase()?`<div class="hint">Using the place picture “${esc(o.ref.name)}”.</div>`:''}
+      <div class="actions" style="margin-top:6px"><button class="b s" onclick="copyLocPrompt(${i})">Copy image prompt</button>
+        <label class="b s" style="cursor:pointer">${o.ref?'Replace photo':'+ Add photo'}<input type="file" accept="image/png,image/jpeg,image/webp" style="display:none" onchange="addLocPhoto(${i},this)"></label></div></div></div>`).join('')}
+  </div>`;
+}
+const copyLocPrompt=guard(async i=>{const p=P(),o=locationGroups(p)[i];const t=locationPrompt(p,o);try{await navigator.clipboard.writeText(t);toast2('Image prompt copied.')}catch(e){prompt('Copy this image prompt:',t)}});
+const addLocPhoto=guard(async(i,inp)=>{const f=inp.files[0];if(!f)return;const p=P(),o=locationGroups(p)[i];
+  if(o.ref){await api(`/api/projects/${p.id}/refs/${o.ref.id}`,'DELETE')}
+  const fd=new FormData();fd.append('name',o.name);fd.append('kind','place');fd.append('file',f);
+  S.project=await api(`/api/projects/${P().id}/refs`,'POST',fd);renderStory();toast2('Place photo added. Scenes in this place use it now.')});
 function refsCard(){
   const p=P();
   return `<div class="card" data-acc="cast"><h2>Headshot &amp; scene references <small>add every character (one photo per age) and place, then click which ones go into each scene</small></h2>
@@ -786,12 +825,13 @@ const ST_SECS=[3,4,5,6,8,10,12,15,20];
 const tagChips=b=>[b.seconds?`<i class="tg t">${esc(b.seconds)} s</i>`:'',b.shot_size?`<i class="tg">${esc(ABBR[b.shot_size]||b.shot_size)}</i>`:'',b.angle&&b.angle!=='eye level'?`<i class="tg">${esc(b.angle)}</i>`:'',b.shot_type?`<i class="tg t">${esc(b.shot_type)}</i>`:'',b.move&&b.move!=='static'?`<i class="tg m">${esc(b.move)}</i>`:''].join('');
 const tagText=b=>[ABBR[b.shot_size]||b.shot_size,b.angle,b.shot_type,b.move].filter(Boolean).join(' · ');
 const store={get(k){try{return JSON.parse(localStorage.getItem(k)||'{}')}catch(e){return {}}},set(k,o,v){try{const s=store.get(k);s[o]=v;localStorage.setItem(k,JSON.stringify(s))}catch(e){}}};
-const ACC_OPEN=new Set(['story','writer','music','film','cont']);
+const ACC_OPEN=new Set(['story','writer','music','film','cont','locs']);
 function accSum(key){
   const p=P();if(!p)return '';
   const n=o=>Object.keys(o||{}).length;
   if(key==='story'){const w=(p.theme||'').trim().split(/\s+/).filter(Boolean).length;return w?`${w} words · ${p.beats.length?p.beats.length+' scenes planned':'not planned yet'}`:'write your story here'}
   if(key==='cast'){const names=[...new Set(p.refs.map(r=>r.name))];return p.refs.length?`${p.refs.length} photos: ${names.slice(0,5).join(', ')}${names.length>5?'…':''}`:'none yet. Add your characters and places'}
+  if(key==='locs'){const g=locationGroups(p);return g.length?`${g.length} place${g.length>1?'s':''}, ${g.filter(o=>o.ref).length} with a photo`:''}
   if(key==='costumes')return n(p.costumes)?`${n(p.costumes)} characters`:'not decided yet';
   if(key==='sets')return n(p.sets)?`${n(p.sets)} place${n(p.sets)>1?'s':''}`:(p.beats.some(b=>b.shot_size)?'':'not planned yet');
   if(key==='bible')return p.logline||'';
@@ -858,7 +898,8 @@ async function renderSetup(){
     <div class="row"><div><label>Ollama URL</label><input id="c_ourl" value="${esc(o.url)}"></div>
       <div><label>Ollama model</label><input id="c_omodel" list="mods" value="${esc(o.model)}"><datalist id="mods">${models.map(m=>`<option value="${esc(m)}">`).join('')}</datalist></div>
       <div><label>Temperature</label><input id="c_otemp" type="number" step="0.1" value="${o.temperature}"></div>
-      <div><label>Context size</label><input id="c_octx" type="number" value="${o.num_ctx}"></div></div>
+      <div><label>Context size</label><input id="c_octx" type="number" value="${o.num_ctx}"></div>
+      <div><label>Reasoning</label><select id="c_orsn" title="For models that think first and have levels (for example Muse Glimmer). Low is fastest. Leave on Off for ordinary models.">${[['','Off (default)'],['low','Low'],['medium','Medium'],['high','High']].map(([v,t])=>`<option value="${v}" ${(o.reasoning||'')===v?'selected':''}>${t}</option>`).join('')}</select></div></div>
     <div class="row"><div><label>Other API URL</label><input id="c_xurl" value="${esc(x.url)}"></div>
       <div><label>Model</label><input id="c_xmodel" value="${esc(x.model)}"></div>
       <div><label>API key ${x.key_set?'<span class="pill ok">saved</span>':''}</label><input id="c_xkey" type="password" autocomplete="off" placeholder="${x.key_set?'leave blank to keep':''}"></div></div>
@@ -924,7 +965,7 @@ const uploadMm=guard(async()=>{const f=$('#u_mm').files[0];if(!f)throw new Error
 const saveConfig=guard(async()=>{
   const body={llm:{writer:$('#c_writer').value,review:$('#c_review').checked,
       gemini:{api_key:$('#c_gkey').value,model:$('#c_gmodel').value.trim(),thinking:$('#c_gthink').value},
-      ollama:{url:$('#c_ourl').value,model:$('#c_omodel').value.trim(),temperature:$('#c_otemp').value,num_ctx:$('#c_octx').value},
+      ollama:{url:$('#c_ourl').value,model:$('#c_omodel').value.trim(),temperature:$('#c_otemp').value,num_ctx:$('#c_octx').value,reasoning:$('#c_orsn').value},
       openai:{url:$('#c_xurl').value,model:$('#c_xmodel').value.trim(),api_key:$('#c_xkey').value}},
     comfy:{url:$('#c_curl').value},film:{width:$('#c_w').value,height:$('#c_h').value,fps:$('#c_fps').value,ref_prefix:$('#c_pref').checked,still_chain:$('#c_chain').checked,chain_headshots:$('#c_chh').checked,place_first:$('#c_pf').checked,image_model:$('#c_model').value,ph3_width:$('#c_pw').value,ph3_height:$('#c_ph').value,ideogram_width:$('#c_iw').value,ideogram_height:$('#c_ih').value,ideogram_boxes:$('#c_ibox').checked}};
   if($('#k_video'))body.cloud={video:$('#k_video').checked,stills:$('#k_stills').checked,fal_key:$('#k_fal').value,ideogram_key:$('#k_ideo').value,video_model:$('#k_model').value,draft_res:$('#k_draft').value,final_res:$('#k_final').value,aspect:$('#k_aspect').value,ideogram_speed:$('#k_speed').value,cap:$('#k_cap').value};
@@ -958,5 +999,6 @@ const saveMap=guard(async slot=>{const m={};document.querySelectorAll(`select[da
 
 init();
 </script>
+<script src="/static/hi.js"></script>
 </body>
 </html>

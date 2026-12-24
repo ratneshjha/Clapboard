@@ -35,7 +35,7 @@ import ph3img
 import writer
 import staging
 
-VERSION = "v7v"
+VERSION = "v7y"
 FROZEN = bool(getattr(sys, "frozen", False))  # True inside the installed Windows / Mac app
 BASE = Path(getattr(sys, "_MEIPASS", None) or Path(__file__).parent).resolve()  # the page, workflows and other bundled files
 
@@ -1127,7 +1127,9 @@ def job_plan(pid):
                 scene_card={k: str(v) for k, v in card.items()},
                 link="new_shot"))
         for nb in beats:
-            if nb["outfits"]:
+            if not proj.get("use_costumes", True):
+                nb["wardrobe"], nb["outfits"] = "", {}
+            elif nb["outfits"]:
                 nb["wardrobe"] = writer.compose_wardrobe(proj.get("costumes"), nb["outfits"])  # references only by default; the user opts in to "continue" per scene
 
         for i in range(1, len(beats)):
@@ -1437,6 +1439,7 @@ def ph3_inputs(proj, beat):
 
 def still_plan(proj, beat):
     """What the image model will receive for this scene: picture files, picture labels and the final prompt."""
+    beat = h3.clothes_beat(proj, beat)
     if image_model() == "ideogram":
         film = cfg()["film"]
         style = ph3img.shorten(ph3img.clean(h3.proj_style(proj))) if film.get("append_style", True) else ""
@@ -2455,6 +2458,7 @@ def film_file(pid):
 
 @app.route("/api/projects/<pid>/costume-plan", methods=["POST"])
 def api_costume_plan(pid):
+    update_project(pid, lambda p: p.update(use_costumes=True))  # asking for costumes turns them back on
     load_project(pid)
     redo = bool((request.get_json(silent=True) or {}).get("redo"))
     return jsonify(job_public(submit("llm", "costumes", "Costume plan", job_costumes(pid, redo), pid)))
