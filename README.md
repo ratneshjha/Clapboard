@@ -4,7 +4,7 @@
 
 Your story -> beats -> dialogue -> stills -> MiniMax H3 clips (ComfyUI or fal.ai) -> one finished film.
 
-![Storyboard tab](docs/storyboard.webp)
+![Storyboard tab](docs/storyboard.png)
 
 ## What it does
 - **Plans the film.** The writer reads your story and splits it into beats (scenes). In narrative mode it decides how many scenes the story needs; in timer mode you choose the length.
@@ -69,16 +69,16 @@ The app keeps your projects, settings and API keys in a `data` folder: next to t
 | NVIDIA / OpenAI | API key, URL, model | Reasoning is switched off for Nemotron so it answers directly. |
 
 Press **Save**, then **Test writer**. Do this before planning a film.
-
+![Setup tab](docs/setup.png)
 The "Second pass" checkbox re-checks logic and Hindi. It is off by default because it roughly doubles writing time.
 
 ## Making a film
 1. **Story tab**: add a photo for every character and place. For a childhood photo use the same name and choose age
    "child". Write your story, choose the length, press the break-into-beats button.
-   ![Story tab](docs/Story-Building.webp)
+   ![Story tab](docs/front.png)
 2. **Storyboard tab**: scenes are written a few at a time. Open a scene and **click the characters and places** that
    should be in it (they are pre-selected by name and age). Keeping 2-4 per scene works best; 9 pictures is the limit.
-   ![Storyboard tab](docs/storyboard.webp)
+   ![Storyboard tab](docs/storyboard.png)
 3. Check the dialogue, tick **Approved** (or Approve all).
 4. Render **scenes 1 and 2 first** and watch them (as drafts if you like). Then **Render remaining** and **Join film**.
 
