@@ -3253,25 +3253,20 @@ def selftest():
 def main():
     if "--selftest" in sys.argv:
         selftest()
-    port = 7860
+    port = os.environ.get("CLAPBOARD_PORT", 7860)
+    host = os.environ.get("CLAPBOARD_HOST", "127.0.0.1")
+    url = f"http://{host}:{port}"
+    
     if not _port_free(port):
-        if _is_clapboard(port):  # already running: just show it again instead of starting a second copy
-            print(f"\n  Clapboard is already running at http://127.0.0.1:{port}\n")
-            if FROZEN or os.environ.get("CLAPBOARD_OPEN") == "1":
-                import webbrowser
-                webbrowser.open(f"http://127.0.0.1:{port}")
-            return
-        port = next((p for p in range(7861, 7900) if _port_free(p)), 0)  # something else uses 7860
-        if not port:
-            raise SystemExit("Ports 7860-7899 are all in use. Close other programs and try again.")
-    url = f"http://127.0.0.1:{port}"
+        raise SystemExit(f"Ports {port} is in use. Close conflicting app or set CLAPBOARD_PORT to change server port.")
+    
     print(f"\n  Clapboard {VERSION} running at {url}")
     print(f"  Your projects and settings are in: {DATA}")
     print("  Close this window to quit.\n")
     if FROZEN or os.environ.get("CLAPBOARD_OPEN") == "1":  # start.bat opens the browser itself
         import webbrowser
         threading.Timer(1.5, lambda: webbrowser.open(url)).start()
-    app.run(host="127.0.0.1", port=port, threaded=True, debug=False)
+    app.run(host=host, port=port, threaded=True, debug=False)
 
 
 if __name__ == "__main__":
