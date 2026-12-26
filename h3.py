@@ -48,13 +48,42 @@ def norm_age(value):
             "youth": "young adult", "old": "older", "elderly": "older"}.get(v, v if v in AGES else "")
 
 
+def char_name(text):
+    """The bare name from whatever the writer put in a cast list: "Kajal (woman), photo as young adult" -> "Kajal"."""
+    t = re.sub(r"\s*[\(\[].*?[\)\]]", "", str(text or ""))  # drop "(woman)"
+    t = re.split(r"\s*[,;:\u2013\u2014]\s*|\s+-\s+|\s+(?:photo|as)\b", t, maxsplit=1)[0]
+    return t.strip()
+
+
+def char_age(text):
+    """The age the writer attached to a cast entry: "Kajal (woman), photo as young adult" -> "young adult"."""
+    t = str(text or "").lower()
+    for word in sorted(AGES + ("young", "youth", "old", "elderly", "kid", "teenager", "childhood"), key=len, reverse=True):
+        if re.search(rf"(?<![a-z]){word}(?![a-z])", t):
+            return norm_age(word)
+    return ""
+
+
+def clean_char(text):
+    """Keep the name and its "(woman)" note, drop descriptions like ", photo as young adult"."""
+    name = char_name(text)
+    m = re.search(r"[\(\[](.*?)[\)\]]", str(text or ""))
+    note = m.group(1).strip() if m and not norm_age(m.group(1)) and char_age(m.group(1)) == "" else ""
+    return f"{name} ({note})" if name and note else name
+
+
 def beat_ages(beat):
-    return {str(k).strip().lower(): norm_age(v) for k, v in (beat.get("ages") or {}).items() if norm_age(v)}
+    ages = {str(k).strip().lower(): norm_age(v) for k, v in (beat.get("ages") or {}).items() if norm_age(v)}
+    for c in beat.get("characters") or []:  # an age written inside the cast entry counts when the scene gives none
+        n, a = char_name(c).lower(), char_age(str(c))
+        if n and a and n not in ages:
+            ages[n] = a
+    return ages
 
 
 def same_person(a, b):
     """'Arjun' and 'Arjun Verma' are the same person."""
-    a, b = (re.sub(r"\s*[\(\[].*?[\)\]]", "", x).strip().lower() for x in (a, b))  # "Charan Singh (man)" -> "charan singh"
+    a, b = (char_name(x).lower() for x in (a, b))  # "Charan Singh (man), older" -> "charan singh"
     return bool(a and b) and (a == b or a == b.split()[0] or b == a.split()[0])
 
 
@@ -229,6 +258,39 @@ def speech_seconds(words, language):
     n = len(re.findall(r"\S+", words))
     rate = 2.2 if str(language or "hindi").lower().startswith("hi") else 2.6
     return max(0.8, n / rate + 0.3 * len(re.findall(r"[.?!।…]", words)))
+
+
+def apply_say_as(words, table):
+    """Swap words for the spelling the video model pronounces better. Only the words sent to the model change;
+    the dialogue text and the subtitles keep the proper spelling."""
+    for old, new in (table or {}).items():
+        old, new = str(old).strip(), str(new).strip()
+        if old and new:
+            words = re.sub(rf"(?<![\w\u0900-\u097F]){re.escape(old)}(?![\w\u0900-\u097F])", new, words)
+    return words
+
+
+PERF_KEYS = ("start", "middle", "end")
+
+
+def performance_stages(beat):
+    p = beat.get("performance") or {}
+    return [str(p.get(k) or "").strip() for k in PERF_KEYS if str(p.get(k) or "").strip()]
+
+
+def performance_text(beat, seconds, tag=lambda t: t):
+    """The scene's expression and action timeline as timed sentences: (0-5s) ... (5-10s) ... (10-15s) ..."""
+    stages = performance_stages(beat)
+    if not stages:
+        return ""
+    n = len(stages)
+    out = []
+    for i, text in enumerate(stages):
+        a, b = round(seconds * i / n, 1), round(seconds * (i + 1) / n, 1)
+        out.append(f"({a:g}-{b:g}s) " + tag(single_clip(text)).strip().rstrip(".") + ".")
+    tail = (" Every change of expression and movement happens gradually over several seconds, never abruptly, "
+            "and the shot stays one continuous take.") if n > 1 else ""
+    return " ".join(out) + tail + " "
 
 
 def timed_action(action, seconds):
@@ -505,7 +567,7 @@ def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, t
     seconds = clip_seconds(proj, beat)
     cleaned = []
     for speaker, note, words in lines:
-        words = words.strip().strip('"“”')
+        words = apply_say_as(words.strip().strip('"“”'), proj.get("say_as"))
         if not re.search(r"[.?!।…]$", words):
             words += "।" if lang.lower().startswith("hi") else "."
         cleaned.append((speaker, note, words, speech_seconds(words, lang)))
@@ -538,7 +600,11 @@ def compose_prompt(proj, beat, members, continued, frame_picture, voices=None, t
     if beat.get("wardrobe"):
         wardrobe_text = re.sub(r'\bnow\s+(?=wearing|dressed)', '', beat['wardrobe'], flags=re.I)
         parts.append(f"{tagged(wardrobe_text).rstrip('.')}. ")
-    parts.append((timed_action(action, clip_seconds(proj, beat)) if timeline else action.rstrip(".") + ". "))
+    perf = performance_text(beat, seconds, tagged)
+    if perf:  # the performance timeline sets the order of expressions and movements; the action is the setup
+        parts.append(action.rstrip(".") + ". " + perf)
+    else:
+        parts.append((timed_action(action, clip_seconds(proj, beat)) if timeline else action.rstrip(".") + ". "))
     if beat.get("camera"):
         parts.append(f"{tagged(single_clip(beat['camera'])).rstrip('.')}. ")
     if spoken:

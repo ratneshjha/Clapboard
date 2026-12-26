@@ -147,7 +147,7 @@ def runaway(text):
     return sum(ch.isspace() for ch in t) > len(t) * 0.5 or t[-150:] in t[:-150]
 
 
-def _finish(text, finish, thought, name):
+def _finish(text, finish, thought, name, limit=None):
     if str(finish).lower() in ("length", "max_tokens"):
         stuck = runaway(text)
         if stuck:
@@ -156,7 +156,9 @@ def _finish(text, finish, thought, name):
         else:
             msg = (f"{name} ran out of room before finishing ({len(text):,} characters written)"
                    + (" (it spent it on thinking)" if thought and len(text) < 500 else "") + "."
-                   + (" Raise Context size in Setup > Writer (32768 if your graphics card allows)." if name == "Ollama" else "")
+                   + ((f" It reached the reply limit of {limit:,} tokens, so a bigger Context size will not help: plan fewer scenes at a time."
+                       if limit and limit >= 40000 else
+                       " Raise Context size in Setup > Writer (32768 if your graphics card allows).") if name == "Ollama" else "")
                    + (" The context size is set when the server starts, not here. Restart it with a bigger one"
                       " (llama.cpp: -c 32768, LM Studio: Context Length)." if name == "Your local server" else ""))
         if TRUNC_FILE:
@@ -226,7 +228,7 @@ def chat(llm, system, user, json_mode=True, notify=None, cancelled=None):
             raise Truncated(f"Ollama's context size ({ctx:,}) is too small for this request (about {est:,} tokens just to read it). "
                             f"Raise Context size in Setup > Writer, for example to {max(32768, ctx * 2):,}.")
         body = {"model": o["model"], "messages": msgs, "stream": True, "think": (o.get("reasoning") if o.get("reasoning") in ("low", "medium", "high") else False), "keep_alive": "10m",
-                "options": {"temperature": o["temperature"], "num_ctx": ctx, "num_predict": max(1500, min(28672, room - 256)),
+                "options": {"temperature": o["temperature"], "num_ctx": ctx, "num_predict": max(1500, min(57344, room - 256)),
                             "repeat_penalty": 1.05}}
         if json_mode:
             body["format"] = "json"
@@ -241,7 +243,7 @@ def chat(llm, system, user, json_mode=True, notify=None, cancelled=None):
                 raise
         out = ask()
         try:
-            return _finish(*out, "Ollama")
+            return _finish(*out, "Ollama", limit=body["options"]["num_predict"])
         except Truncated as e:
             if not (json_mode and getattr(e, "stuck", False)):
                 raise
@@ -249,7 +251,7 @@ def chat(llm, system, user, json_mode=True, notify=None, cancelled=None):
                 notify("Ollama got stuck. Asking again without forced JSON...")
             body.pop("format", None)
             out = ask()
-            return _finish(*out, "Ollama")
+            return _finish(*out, "Ollama", limit=body["options"]["num_predict"])
     o = llm["openai"]
     url = o["url"].rstrip("/")
     if not url.endswith("/v1"):
@@ -408,8 +410,14 @@ THE ORIGINAL STORY:
 LEAD CAST (use these exact names):
 @CAST@
 
+STORY BIBLE (what the whole film is about; every scene must stay consistent with it):
+@BIBLE@
+
 WHOLE OUTLINE:
 @OUTLINE@
+
+THE STORY SO FAR (what has already happened before beat @FIRST@):
+@SOFAR@
 
 DIALOGUE ALREADY WRITTEN JUST BEFORE THIS PART:
 @PREV@
@@ -430,6 +438,9 @@ DESCRIPTION RULES (English):
 - Each person is the age given in the beat's "ages"; looks, behaviour and speech must match that age. A beat with a
   child or teen stays strictly age-appropriate: no romantic, sexual or body-focused content.
 - For a "continue" beat, start from exactly where the previous beat ends: same positions, clothes and light.
+- A beat may have a "thread": what carries over from the scene before, what changes by the end of this scene, and what it
+  sets up for later. The action and the dialogue must honour all three. Nobody may know or refer to something that has not
+  happened yet in THE STORY SO FAR or in this beat.
 - When a beat has "staging", the action and the image prompt must keep every person on the side of the frame it states, facing
   the way it states, in the stated shot size, and must not move the furniture of the set layout.
 @IMGRULES@
@@ -1208,10 +1219,132 @@ def beat_seconds(proj, b):
 
 def _beat_brief(proj, i):
     b = proj["beats"][i]
-    return {"n": i + 1, "title": b["title"], "summary": b["summary"], "link": b.get("link", "new_shot"),
+    thread = {k: v for k, v in (b.get("thread") or {}).items() if str(v or "").strip()}
+    return {**({"thread": thread} if thread else {}), "n": i + 1, "title": b["title"], "summary": b["summary"], "link": b.get("link", "new_shot"),
             "characters": b.get("characters", []), "ages": b.get("ages", {}), "location": b.get("location", ""),
             "wardrobe": b.get("wardrobe", ""), "scene_card": b.get("scene_card", {}),
             **({"staging": staging.text(proj, b)} if b.get("blocking") or b.get("shot_size") else {})}
+
+
+STORYPLAN = """FILM: @TITLE@ - @LOGLINE@
+THE ORIGINAL STORY:
+@STORY@
+
+CAST (use these exact names):
+@CAST@
+
+THE BEATS, IN ORDER:
+@OUTLINE@
+
+@PART@
+
+Write plain, concrete English. Do not mention clothes, camera moves or visual style. Do not invent events that are not in the
+story or the beats."""
+
+BIBLE_SHAPE = ('"bible": {"premise": "one or two sentences", "arc": "how the film moves from its first beat to its last, in 2-4 sentences", '
+               '"characters": [{"name": "exact cast name", "wants": "what this person wants in the film", "feels": "how they feel at the '
+               'start and how that changes", "bond": "their relationship with the others"}], "timeline": "when and where it happens and how '
+               'much time passes", "motifs": ["a recurring object, phrase or image"]}')
+THREAD_SHAPE = ('"threads": [{"n": <beat number>, "carries": "what continues from the scene before (empty for beat 1)", "changes": '
+                '"what is different by the end of this scene: a fact learned, a feeling that shifted, a decision, a change of place", '
+                '"sets_up": "what this scene prepares for a later one (empty if nothing)"}]')
+
+
+def bible_to_text(b):
+    """The story bible as plain text the user can read and edit."""
+    if not isinstance(b, dict):
+        return str(b or "").strip()
+    out = []
+    for key, label in (("premise", "Premise"), ("arc", "Arc"), ("timeline", "Timeline")):
+        if str(b.get(key) or "").strip():
+            out.append(f"{label}: {str(b[key]).strip()}")
+    chars = [c for c in (b.get("characters") or []) if isinstance(c, dict) and str(c.get("name") or "").strip()]
+    if chars:
+        out.append("Characters:")
+        for c in chars:
+            bits = [f"{lab}: {str(c[k]).strip()}" for k, lab in (("wants", "wants"), ("feels", "feels"), ("bond", "bond")) if str(c.get(k) or "").strip()]
+            out.append(f"- {str(c['name']).strip()} ({'; '.join(bits)})" if bits else f"- {str(c['name']).strip()}")
+    motifs = [str(m).strip() for m in (b.get("motifs") or []) if str(m).strip()]
+    if motifs:
+        out.append("Motifs: " + "; ".join(motifs))
+    return "\n".join(out)
+
+
+def clean_thread(t):
+    t = t if isinstance(t, dict) else {}
+    return {k: str(t.get(k) or "").strip()[:400] for k in ("carries", "changes", "sets_up")}
+
+
+def story_plan(llm, proj, notify=None, cancelled=None, per_call=15):
+    """Think about how the scenes connect: a story bible for the whole film and, for every scene, what carries over from the
+    scene before, what changes in it and what it sets up. Returns {"bible": text, "threads": {index: {...}}}."""
+    beats = proj["beats"]
+    outline_text = "\n".join(f"{k + 1}. {b.get('title', '')}: {b.get('summary', '')}"
+                             + (f" [people: {', '.join(map(str, b.get('characters') or []))}]" if b.get("characters") else "")
+                             + (f" [place: {b['location']}]" if b.get("location") else "")
+                             for k, b in enumerate(beats))
+    base = dict(TITLE=proj.get("title") or proj.get("name", ""), LOGLINE=proj.get("logline", ""), STORY=proj.get("theme", ""),
+                CAST=cast_text(proj), OUTLINE=outline_text)
+    bible, threads, size = "", {}, per_call
+    a = 0
+    while a < len(beats):
+        if cancelled and cancelled():
+            break
+        b = min(len(beats), a + size)
+        if notify:
+            notify("Thinking about how the scenes connect..." if a == 0 else f"Linking scenes {a + 1}-{b}...")
+        if a == 0:
+            part = (f"Plan how this film hangs together. Return JSON: {{{BIBLE_SHAPE}, {THREAD_SHAPE}}}. "
+                    f"Give threads only for beats 1 to {b}.")
+        else:
+            part = (f"THE STORY BIBLE (already decided):\n{bible}\n\nReturn JSON: {{{THREAD_SHAPE}}} for beats {a + 1} to {b} only. "
+                    f"Beat {a} was: {beats[a - 1].get('summary', '')}")
+        try:
+            d = chat_json(llm, SYSTEM, fill(STORYPLAN, PART=part, **base), "threads" if a else "bible", notify, cancelled)
+        except Truncated:
+            if size <= 4:
+                raise
+            size = max(4, size // 2)
+            continue
+        except Exception:
+            if a == 0:
+                raise
+            break  # keep what is done; the rest can be planned again later
+        if a == 0:
+            bible = bible_to_text(d.get("bible"))
+        for item in (d.get("threads") or []):
+            if not isinstance(item, dict):
+                continue
+            try:
+                n = int(item.get("n")) - 1
+            except (TypeError, ValueError):
+                continue
+            if 0 <= n < len(beats):
+                threads[n] = clean_thread(item)
+        a = b
+    return {"bible": bible, "threads": threads}
+
+
+def story_so_far(proj, first):
+    """What has happened before scene `first` (0-based), kept short: the last scenes in full, earlier ones as titles,
+    and where the last scene left everyone."""
+    beats = proj["beats"]
+    if first <= 0:
+        return "(this is the opening: nothing has happened yet)"
+    recent = range(max(0, first - 6), first)
+    older = range(0, max(0, first - 6))
+    out = []
+    if older:
+        out.append("Earlier: " + "; ".join(f"{k + 1}. {beats[k].get('title', '')}" for k in older))
+    out += [f"{k + 1}. {beats[k].get('title', '')}: {beats[k].get('summary', '')}"
+            + (f" (changes: {beats[k]['thread']['changes']})" if (beats[k].get("thread") or {}).get("changes") else "")
+            for k in recent]
+    last = beats[first - 1]
+    state = [x for x in (f"place: {last['location']}" if last.get("location") else "",
+                         f"wearing: {last['wardrobe']}" if last.get("wardrobe") else "") if x]
+    if state:
+        out.append("Where the last scene left things: " + "; ".join(state))
+    return "\n".join(out)
 
 
 def write_batch(llm, proj, indexes, notify=None, cancelled=None):
@@ -1226,7 +1359,8 @@ def write_batch(llm, proj, indexes, notify=None, cancelled=None):
                   CAST=cast_text(proj), LANG=proj["language"], WORDS=words, CLIP=clip,
                   IMGSPEC=IMGSPEC.get(IMAGE_MODEL, IMGSPEC["qwen"]),
                   IMGRULES=img_rules())
-    user = fill(WRITE, OUTLINE="\n".join(f"{k + 1}. [{b.get('link')}] {b['title']}: {b['summary']}"
+    user = fill(WRITE, BIBLE=(proj.get("bible") or "").strip() or "(none: the story above is all there is)",
+                SOFAR=story_so_far(proj, first), OUTLINE="\n".join(f"{k + 1}. [{b.get('link')}] {b['title']}: {b['summary']}"
                                          for k, b in enumerate(beats)),
                 PREV=prev, FIRST=first + 1, LAST=indexes[-1] + 1,
                 BEATS=json.dumps([_beat_brief(proj, i) for i in indexes], ensure_ascii=False, indent=1), **common)

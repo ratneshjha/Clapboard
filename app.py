@@ -27,6 +27,7 @@ import requests
 from flask import Flask, jsonify, request, send_from_directory
 
 import h3
+import ltx
 import subtitles
 import risk
 import cloud
@@ -35,7 +36,7 @@ import ph3img
 import writer
 import staging
 
-VERSION = "v7y"
+VERSION = "v7z3"
 FROZEN = bool(getattr(sys, "frozen", False))  # True inside the installed Windows / Mac app
 BASE = Path(getattr(sys, "_MEIPASS", None) or Path(__file__).parent).resolve()  # the page, workflows and other bundled files
 
@@ -338,7 +339,7 @@ def blank_beat(**kw):
          "refs": [], "images": [], "selected_image": None, "videos": [], "selected_video": None,
          "link": "new_shot", "wardrobe": "", "scene_card": {}, "action": "", "camera": "", "sound": "",
          "approved": False, "review_note": "", "prompt_override": "", "use_still": False, "ages": {}, "refs_manual": False, "legacy_prompt": "",
-         "still_follow": True, "outfits": {}, "blocking": {}, "shot_size": "", "angle": "", "move": "", "shot_type": "", "seconds": "", "still_ok": False, "shot_locked": False, "shot_why": "", "camera_hand": False, "key_scene": False, "risk": {}, "fixes": []}
+         "still_follow": True, "outfits": {}, "blocking": {}, "shot_size": "", "angle": "", "move": "", "shot_type": "", "seconds": "", "still_ok": False, "shot_locked": False, "shot_why": "", "camera_hand": False, "key_scene": False, "risk": {}, "fixes": [], "thread": {}}
     b.update(kw)
     return b
 
@@ -353,11 +354,15 @@ def assign_refs(proj):
         b["refs"] = [r for r in b.get("refs", []) if r in ids]
         if b.get("refs_manual"):
             continue
-        names = [str(n) for n in b.get("characters", [])]
+        names = [h3.char_name(n) for n in b.get("characters", [])]
         try:
             names += [s for s, _, _ in h3.parse_dialogue(b.get("dialogue", ""))]
         except RuntimeError:
             pass
+        for r in people:  # a person named in the title, summary or action is in the scene too
+            text = " ".join(str(b.get(k) or "") for k in ("title", "summary", "action"))
+            if re.search(rf"(?<!\w){re.escape(r['name'].split()[0])}(?!\w)", text, re.I):
+                names.append(r["name"])
         ages = h3.beat_ages(b)
         picked = []
         for name in names:
@@ -367,8 +372,9 @@ def assign_refs(proj):
             want = next((v for k, v in ages.items() if h3.same_person(k, cands[0]["name"])), "")
             if want:
                 match = [r for r in cands if r.get("age") == want]
-                if not match and want in ("young adult", "adult"):
-                    match = [r for r in cands if r.get("age") in ("young adult", "adult")]
+                if not match and want in ("young adult", "adult", "older"):  # nearest grown-up photo, never a child or teen
+                    rng = ["young adult", "adult", "older"]
+                    match = sorted((r for r in cands if r.get("age") in rng), key=lambda r: abs(rng.index(r["age"]) - rng.index(want)))
             else:
                 match = cands if len(cands) == 1 else []
             if match:
@@ -727,7 +733,7 @@ def guess_mapping(slot, wf):
             g["height"] = {"node": pn, "field": "height"}
         return g
     if slot in ("image", "image_ideogram"):
-        for i, nid in enumerate(loads[:4]):
+        for i, nid in enumerate(loads[:(4 if slot == "image_ideogram" else 10)]):
             g[f"ref{i + 1}"] = {"node": nid, "field": "image"}
     elif loads:
         g["image"] = {"node": loads[0], "field": "image"}
@@ -799,7 +805,7 @@ def build_workflow(slot, prompt, refs=None, image=None, width=None, height=None,
     put("seconds", seconds)
     if image:
         put("image", image)
-    slots = [r for r in (f"ref{k}" for k in range(1, 10)) if m.get(r)]
+    slots = [r for r in (f"ref{k}" for k in range(1, 11)) if m.get(r)]
     if slot == "image_ph3":
         files = list(refs or [])
         for i, r in enumerate(slots):
@@ -997,6 +1003,29 @@ def apply_costumes(p):
             b["wardrobe"] = text
 
 
+def apply_story_plan(pid, got, only_missing=False):
+    def put(p):
+        if got.get("bible") and not (only_missing and (p.get("bible") or "").strip()):
+            p["bible"] = got["bible"]
+        for i, t in (got.get("threads") or {}).items():
+            if i < len(p["beats"]) and not (only_missing and any((p["beats"][i].get("thread") or {}).values())):
+                p["beats"][i]["thread"] = t
+    update_project(pid, put)
+
+
+def job_story_plan(pid):
+    def run(job):
+        llm = cfg()["llm"]
+        proj = load_project(pid)
+        if not proj["beats"]:
+            raise RuntimeError("Plan the film first: there are no scenes yet.")
+        job["message"] = f"Thinking about how the scenes connect with {writer.writer_label(llm)}..."
+        got = writer.story_plan(llm, proj, _notify(job), lambda: job["cancel"])
+        apply_story_plan(pid, got)
+        job["message"] = f"Done: a story bible and links for {len(got['threads'])} scenes. Scripts written earlier are not changed."
+    return run
+
+
 def job_staging(pid):
     """Decide each place's fixed layout, where everyone stands in each scene, and the shot size and angle of every beat."""
     def run(job):
@@ -1119,9 +1148,10 @@ def job_plan(pid):
             card = b.get("scene_card") if isinstance(b.get("scene_card"), dict) else {}
             beats.append(blank_beat(
                 title=str(b.get("title", f"Scene {i + 1}")), summary=str(b.get("summary", "")),
-                characters=[str(x) for x in (b.get("characters") or [])],
-                ages={str(k): h3.norm_age(v) for k, v in b["ages"].items() if h3.norm_age(v)}
-                if isinstance(b.get("ages"), dict) else {},
+                characters=[h3.clean_char(x) for x in (b.get("characters") or []) if h3.char_name(x)],
+                ages={**{h3.char_name(x): h3.char_age(x) for x in (b.get("characters") or []) if h3.char_age(x)},
+                      **({str(k): h3.norm_age(v) for k, v in b["ages"].items() if h3.norm_age(v)}
+                         if isinstance(b.get("ages"), dict) else {})},
                 location=str(b.get("location", "")), wardrobe=str(b.get("wardrobe", "")),
                 outfits=writer.clean_outfits(proj.get("costumes"), b.get("outfits")),
                 scene_card={k: str(v) for k, v in card.items()},
@@ -1147,6 +1177,13 @@ def job_plan(pid):
             assign_refs(p)
 
         update_project(pid, apply_outline)
+        try:  # how the scenes connect: a story bible and a thread for every scene, read by the scripts that follow
+            job["message"] = "Thinking about how the scenes connect..."
+            apply_story_plan(pid, writer.story_plan(llm, load_project(pid), _notify(job), lambda: job["cancel"]))
+        except Cancelled:
+            raise
+        except Exception:  # noqa: the film can still be written without it; Tools > Plan how the scenes connect runs it again
+            pass
         try:  # positions and shots are planned before the scripts so every script keeps to them
             job["message"] = "Planning positions and shots..."
             proj = load_project(pid)
@@ -1334,7 +1371,7 @@ def still_inputs(proj, beat):
     prev = proj["beats"][i - 1] if i else None
     if not prev or not still_chains(beat) or h3.age_changed(proj, prev, beat):
         places = {r["name"] for r in proj["refs"] if r.get("kind") == "place"}
-        mapped = sum(1 for r in ("ref1", "ref2", "ref3", "ref4") if (cfg()["mappings"].get("image") or {}).get(r))
+        mapped = sum(1 for k in range(1, 11) if (cfg()["mappings"].get("image") or {}).get(f"ref{k}"))
         f4, n4 = fit_slots(rfiles, rnames, mapped or 4, places)  # only as many pictures as the workflow has slots, so the place is never cut silently
         if cfg()["film"].get("place_first", True):  # the place picture first: the people are then put INTO that place
             k = next((j for j, n in enumerate(n4) if n in places), None)
@@ -1346,7 +1383,7 @@ def still_inputs(proj, beat):
     if not path or not path.exists():
         raise RuntimeError(f"Scene {i} has no still yet. Make that one first, or untick "
                            f"'Still follows the previous still' in scene {i + 1}.")
-    slots = sum(1 for r in ("ref1", "ref2", "ref3", "ref4") if (cfg()["mappings"].get("image") or {}).get(r))
+    slots = sum(1 for k in range(1, 11) if (cfg()["mappings"].get("image") or {}).get(f"ref{k}"))
     places = {r["name"] for r in proj["refs"] if r.get("kind") == "place"}
     pairs = list(zip(rfiles, rnames))
     everyone = [x for x in pairs if x[1] not in places]
@@ -1359,8 +1396,8 @@ def still_inputs(proj, beat):
         del people[k]
     need = 1 + len(people) + len(plc)
     if need > slots:
-        more = "Add Load Image nodes to your Qwen workflow, upload it again and map them" if need <= 4 else \
-            "Qwen takes 4 pictures at most, so select fewer people"
+        more = "Add Load Image nodes to your Qwen workflow, upload it again and map them" if need <= 10 else \
+            "Qwen takes 10 pictures at most, so select fewer people"
         raise RuntimeError(f"Scene {i + 1} needs {need} picture slots (previous still + {len(people)} new people{' + the place' if plc else ''}) "
                            f"but only {slots} are mapped. {more}, or untick 'Still follows the previous still'.")
     use = people + plc
@@ -1986,11 +2023,15 @@ def job_video(pid, bid, backend, seconds):
         img = media_dir(pid, "images") / beat["selected_image"]
         if not img.exists():
             raise RuntimeError("The selected image file is missing.")
-        if not beat["video_prompt"].strip():
-            raise RuntimeError("This scene has no video prompt yet.")
+        ltx_text = (beat.get("prompt_override") or "").strip()
+        if not ltx_text and backend == "ltx":  # built in the style the LTX 2.5 guide asks for
+            ltx_text = ltx.compose(proj, beat, seconds)[0]
+        ltx_text = ltx_text or (beat.get("video_prompt") or "").strip()
+        if not ltx_text:
+            raise RuntimeError("This scene has no video prompt yet. Write the script first.")
         job["message"] = "Uploading start frame"
         up = upload_file(img)
-        wf = build_workflow(slot, beat["video_prompt"], image=up,
+        wf = build_workflow(slot, ltx_text, image=up,
                             frames=ltx_frames(seconds, film["fps"]) if backend == "ltx" else None,
                             seconds=seconds)
         job["message"] = "Rendering video"
@@ -2190,7 +2231,44 @@ def api_projects():
 
 
 PROJECT_FIELDS = {"name", "theme", "notes", "duration_sec", "clip_seconds", "language", "style_pref", "auto_length", "score", "title",
-                  "logline", "style_bible", "characters", "locations", "use_costumes", "auto_director", "avoid", "start_from_stills", "pin_next_still", "cut"}
+                  "logline", "style_bible", "characters", "locations", "use_costumes", "auto_director", "avoid", "start_from_stills", "pin_next_still", "cut", "say_as", "bible"}
+
+
+def clean_say_as(v):
+    """'word = spelling' lines (or a dict) -> {word: spelling}."""
+    pairs = []
+    if isinstance(v, dict):
+        pairs = list(v.items())
+    else:
+        for row in str(v or "").splitlines():
+            if "=" in row:
+                x, y = row.split("=", 1)
+                pairs.append((x, y))
+    return {str(x).strip()[:60]: str(y).strip()[:60] for x, y in pairs if str(x).strip() and str(y).strip()}
+
+
+COMMON_OK = {"माँ", "कहाँ", "यहाँ", "वहाँ", "जहाँ", "हाँ"}  # very common words, usually pronounced correctly
+
+
+@app.route("/api/projects/<pid>/speech-check")
+def api_speech_check(pid):
+    """Words in the dialogue that video models often mispronounce (the chandrabindu), with a safer spelling."""
+    proj = load_project(pid)
+    have = set(clean_say_as(proj.get("say_as")).keys())
+    found = {}
+    for i, b in enumerate(proj["beats"]):
+        try:
+            lines = h3.parse_dialogue(b.get("dialogue", ""))
+        except RuntimeError:
+            continue
+        for _sp, _note, words in lines:
+            for w in re.findall(r"[\u0900-\u097F]+", words):
+                if "\u0901" in w and w not in have:
+                    o = found.setdefault(w, {"word": w, "suggest": w.replace("\u0901", "\u0902"), "scenes": [],
+                                             "common": w in COMMON_OK})
+                    if i + 1 not in o["scenes"]:
+                        o["scenes"].append(i + 1)
+    return jsonify({"words": sorted(found.values(), key=lambda o: (o["common"], o["word"]))})
 
 
 @app.route("/api/projects/<pid>", methods=["GET", "PATCH", "DELETE"])
@@ -2213,6 +2291,10 @@ def api_project(pid):
                                     "music_db": max(-40.0, min(0.0, float(v.get("music_db", old.get("music_db", -18)) or -18)))}
                         except (TypeError, ValueError):
                             raise ApiError("Fade and music volume must be numbers.")
+                    elif k == "say_as":
+                        p[k] = clean_say_as(v)
+                    elif k == "bible":
+                        p[k] = str(v or "").strip()[:6000]
                     else:
                         p[k] = int(v) if k in ("duration_sec", "clip_seconds") else v
             if "characters" in body or "locations" in body:
@@ -2255,6 +2337,28 @@ def api_approve_all(pid):
     return jsonify(load_project(pid))
 
 
+def h3_inputs(proj, beat, plan):
+    """What MiniMax receives, picture by picture, for the 'What the model receives' strip."""
+    members = h3.selected_refs(proj, beat)
+    out = []
+    for n, fn in enumerate(plan["files"], 1):
+        who = [m for m in members if fn in (m.get("file"), m.get("body_file"))]
+        m = who[0] if who else {}
+        kind = "place" if m.get("kind") == "place" else ("outfit photo" if m.get("body_file") == fn and m.get("file") != fn else "face photo")
+        out.append({"n": n, "label": f"{m.get('name', '?')} ({kind})", "kind": "ref", "folder": "refs", "file": fn})
+    if plan["frame_pic"]:
+        out.append({"n": plan["frame_pic"], "kind": "frame", "folder": "images" if plan["still"] else "",
+                    "label": "Your approved still: the clip opens on it" if plan["still"] else "Last frame of the previous clip: the clip carries on from it",
+                    "file": plan["still"] or ""})
+    if plan["match_pic"]:
+        out.append({"n": plan["match_pic"], "kind": "guide", "folder": "", "label": "Last frame of the previous clip (guide only)", "file": ""})
+    if plan["end_pic"]:
+        out.append({"n": plan["end_pic"], "kind": "end", "folder": "images", "label": "Next scene's still: the clip ends on it", "file": plan["end_still"]})
+    for v in plan["voices"]:
+        out.append({"n": f"Audio {v['n']}", "kind": "voice", "folder": "", "label": f"Voice sample: {v['name']}", "file": ""})
+    return out
+
+
 @app.route("/api/projects/<pid>/beats/<bid>/h3-prompt")
 def api_h3_prompt(pid, bid):
     proj = load_project(pid)
@@ -2264,7 +2368,7 @@ def api_h3_prompt(pid, bid):
         plan = h3_plan(proj, i, force_frame=cloud_on("video"))
     except RuntimeError as e:
         return jsonify({"prompt": "", "problem": str(e)})
-    return jsonify({"prompt": plan["prompt"], "problem": "", "warning": plan["warning"], "pictures": len(plan["files"]),
+    return jsonify({"inputs": h3_inputs(proj, proj["beats"][i], plan), "prompt": plan["prompt"], "problem": "", "warning": plan["warning"], "pictures": len(plan["files"]),
                     "continued": plan["continued"], "matched": plan["matched"], "chain_cut": plan["chain_cut"],
                     "end_still": plan["end_still"], "end_pic": plan["end_pic"]})
 
@@ -2464,6 +2568,52 @@ def api_costume_plan(pid):
     return jsonify(job_public(submit("llm", "costumes", "Costume plan", job_costumes(pid, redo), pid)))
 
 
+@app.route("/api/projects/<pid>/rematch", methods=["POST"])
+def api_rematch(pid):
+    """Tidy the cast lists the writer produced ("Kajal (woman), photo as young adult" -> "Kajal (woman)" plus an age)
+    and tick the matching photos again in every scene whose photos you did not choose by hand."""
+    def fix(p):
+        for b in p["beats"]:
+            ages = dict(b.get("ages") or {})
+            for c in b.get("characters") or []:
+                if h3.char_age(c) and h3.char_name(c) and not any(h3.same_person(k, c) for k in ages):
+                    ages[h3.char_name(c)] = h3.char_age(c)
+            b["ages"] = ages
+            b["characters"] = [h3.clean_char(c) for c in b.get("characters") or [] if h3.char_name(c)]
+        assign_refs(p)
+        byid = {r["id"]: r for r in p["refs"]}
+        costumes = p.get("costumes") or {}
+        prev_outfits = {}
+        for b in p["beats"]:  # everyone whose photo is ticked is in the scene, and gets an outfit from the list
+            for rid in b.get("refs", []):
+                r = byid.get(rid)
+                if r and r.get("kind") not in ("place", "group") and not any(h3.same_person(c, r["name"]) for c in b.get("characters") or []):
+                    b["characters"] = list(b.get("characters") or []) + [r["name"]]
+            if p.get("use_costumes", True) and costumes:
+                outfits = dict(b.get("outfits") or {})
+                for c in b.get("characters") or []:
+                    key = next((k for k in costumes if h3.same_person(k, c)), None)
+                    if not key or any(h3.same_person(k, key) for k in outfits):
+                        continue
+                    letter = prev_outfits.get(key) or sorted(costumes[key])[0]  # the outfit from the scene before, else the first
+                    if letter in costumes[key]:
+                        outfits[key] = letter
+                b["outfits"] = outfits
+                if outfits:
+                    b["wardrobe"] = writer.compose_wardrobe(costumes, outfits)
+                prev_outfits.update(outfits)
+    update_project(pid, fix)
+    proj = load_project(pid)
+    return jsonify({"project": proj, "scenes": sum(1 for b in proj["beats"] if not b.get("refs_manual")),
+                    "with_photos": sum(1 for b in proj["beats"] if b.get("refs"))})
+
+
+@app.route("/api/projects/<pid>/story-plan", methods=["POST"])
+def api_story_plan(pid):
+    load_project(pid)
+    return jsonify(job_public(submit("llm", "write", "How the scenes connect", job_story_plan(pid), pid)))
+
+
 @app.route("/api/projects/<pid>/staging-plan", methods=["POST"])
 def api_staging_plan(pid):
     load_project(pid)
@@ -2551,7 +2701,7 @@ def api_plan(pid):
 BEAT_FIELDS = {"title", "summary", "characters", "location", "shot", "image_prompt", "video_prompt",
                "dialogue", "refs", "selected_image", "selected_video", "link", "wardrobe", "scene_card",
                "action", "camera", "sound", "approved", "prompt_override", "use_still", "ages", "still_follow", "outfits",
-               "blocking", "shot_size", "angle", "move", "shot_type", "seconds", "still_ok", "shot_locked", "shot_why", "camera_hand", "key_scene", "fixes"}
+               "blocking", "shot_size", "angle", "move", "shot_type", "seconds", "still_ok", "shot_locked", "shot_why", "camera_hand", "key_scene", "fixes", "performance", "thread"}
 
 
 @app.route("/api/projects/<pid>/beats", methods=["POST"])
@@ -2591,6 +2741,47 @@ def api_add_shot(pid, bid):
     return jsonify(out)
 
 
+def link_by_rule(proj, prev, b):
+    """'continue' when the same people, in the same place, in the same clothes and the same age carry on from the previous
+    scene; otherwise 'new_shot'."""
+    def people(x):
+        return sorted({staging.bn(c).split()[0] for c in x.get("characters", []) or [] if staging.bn(c)})
+    if not prev or not staging.loc_key(prev.get("location")) or staging.loc_key(prev.get("location")) != staging.loc_key(b.get("location")):
+        return "new_shot"
+    if people(prev) != people(b) or not people(b):
+        return "new_shot"
+    po, bo = ({staging.bn(k): str(v).upper() for k, v in (x.get("outfits") or {}).items()} for x in (prev, b))
+    if po != bo:
+        return "new_shot"
+    if not po and " ".join(str(prev.get("wardrobe") or "").lower().split()) != " ".join(str(b.get("wardrobe") or "").lower().split()):
+        return "new_shot"
+    if h3.age_changed(proj, prev, b):
+        return "new_shot"
+    return "continue"
+
+
+def apply_link_rule(proj):
+    """Set the start of every scene by the rule. A start you set by hand, and 'match', are left alone."""
+    n = 0
+    for i, b in enumerate(proj["beats"]):
+        if b.get("link_manual") or b.get("link") == "match":
+            continue
+        want = "new_shot" if i == 0 else link_by_rule(proj, proj["beats"][i - 1], b)
+        if b.get("link") != want:
+            b["link"] = want
+            n += 1
+    return n
+
+
+@app.route("/api/projects/<pid>/links-by-rule", methods=["POST"])
+def api_links_by_rule(pid):
+    out = {}
+    update_project(pid, lambda p: out.update(changed=apply_link_rule(p)))
+    res = load_project(pid)
+    res["_links_changed"] = out["changed"]
+    return jsonify(res)
+
+
 @app.route("/api/projects/<pid>/beats/<bid>", methods=["PATCH", "DELETE"])
 def api_beat(pid, bid):
     body = request.get_json(silent=True) or {}
@@ -2609,6 +2800,8 @@ def api_beat(pid, bid):
                 if k in ("dialogue", "action", "camera", "sound", "link", "wardrobe", "prompt_override") \
                         and b.get(k) != v:
                     changed = True
+                if k == "link" and v != b.get("link"):
+                    b["link_manual"] = True  # chosen by hand: the start-by-rule button leaves it alone
                 b[k] = v
                 if k == "refs":
                     b["refs_manual"] = True
@@ -2619,6 +2812,10 @@ def api_beat(pid, bid):
                         b["seconds"] = max(2, min(30, int(float(v)))) if str(v).strip() else ""
                     except (TypeError, ValueError):
                         b["seconds"] = ""
+                if k == "thread":
+                    b["thread"] = writer.clean_thread(v)
+                if k == "performance":
+                    b["performance"] = {kk: str((v or {}).get(kk) or "")[:600] for kk in h3.PERF_KEYS} if isinstance(v, dict) else {}
                 if k == "blocking":
                     b["blocking"] = {n: staging.clean_person(x) for n, x in (v or {}).items() if isinstance(x, dict)}
                     for g in staging.scenes(p["beats"]):
@@ -2896,6 +3093,22 @@ def api_images_all(pid):
         last = j["id"]
         jobs.append(job_public(j))
     return jsonify(jobs)
+
+
+@app.route("/api/projects/<pid>/beats/<bid>/ltx-prompt")
+def api_beat_ltx_prompt(pid, bid):
+    """The LTX prompt Clapboard would send for this scene (or the scene's own prompt when one is typed)."""
+    proj = load_project(pid)
+    b = find_beat(proj, bid)
+    own = (b.get("prompt_override") or "").strip()
+    if own:
+        return jsonify({"prompt": own, "own": True, "warnings": []})
+    seconds = float(request.args.get("seconds") or writer.beat_seconds(proj, b))
+    try:
+        text, warn = ltx.compose(proj, b, seconds)
+    except RuntimeError as e:
+        raise ApiError(str(e))
+    return jsonify({"prompt": text, "own": False, "warnings": warn})
 
 
 @app.route("/api/projects/<pid>/beats/<bid>/video", methods=["POST"])

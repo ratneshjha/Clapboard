@@ -210,6 +210,7 @@ a.b{display:inline-block;text-decoration:none;color:var(--text);border:1px solid
 /* v7x */
 .locrow{display:flex;gap:14px;align-items:flex-start;margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:10px;background:#0c0f15}
 .locrow .actions{display:flex;gap:8px;flex-wrap:wrap}
+.inputs{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 10px}.inp{width:92px}.inp .th{position:relative;width:92px;height:68px;border:1px solid var(--line2);border-radius:8px;overflow:hidden;background:#0c0f15;display:flex;align-items:center;justify-content:center;font-size:22px}.inp .th img{width:100%;height:100%;object-fit:cover}.inp .th b{position:absolute;left:4px;top:4px;background:#000b;color:#fff;border-radius:6px;padding:0 6px;font-size:11px}.inp small{display:block;font-size:11px;line-height:1.25;margin-top:3px;color:var(--muted,#8a93a6)}
 /* v7w: scene panel docks beside the storyboard; grouped menus */
 :root{--dw:min(760px,52vw)}
 #drawer{width:var(--dw)!important;box-shadow:-12px 0 30px #0009;transition:width .18s}
@@ -320,6 +321,21 @@ function render(){
 }
 
 /* ---------- STORY ---------- */
+const sayText=t=>Object.entries(t||{}).map(([a,b])=>a+' = '+b).join('\n');
+const sceneWho=b=>{const nm=t=>String(t).replace(/[\(\[].*?[\)\]]/g,'').split(/\s*[,;:–—]\s*|\s+-\s+|\s+(?:photo|as)\b/)[0].trim().toLowerCase();
+  const out=(b.characters||[]).map(nm);(P().refs||[]).forEach(r=>{if((b.refs||[]).includes(r.id)&&!['place','group'].includes(r.kind))out.push(nm(r.name))});return out.filter(Boolean)};
+const rematch=guard(async()=>{const r=await api(`/api/projects/${P().id}/rematch`,'POST');S.project=r.project;toast2(`Done: ${r.with_photos} of ${S.project.beats.length} scenes now have photos ticked. Scenes you set by hand were not changed.`);render()});
+const storyPlan=guard(async()=>{await api(`/api/projects/${P().id}/story-plan`,'POST');toast2('Thinking about how the scenes connect. Watch the job bar; it takes a minute or two.');pollJobs&&pollJobs()});
+const speechCheck=guard(async()=>{
+  const r=await api(`/api/projects/${P().id}/speech-check`);const box=$('#sayFound');
+  if(!r.words.length){box.innerHTML='<div class="hint">No risky spellings found in the dialogue.</div>';return}
+  box.innerHTML=`<div class="hint" style="margin-top:8px">Tick the ones to change, then press Add. Very common words are shown last and are usually fine.</div>`+
+    r.words.map((o,i)=>`<label class="check"><input type="checkbox" data-say="${i}" ${o.common?'':'checked'}> ${esc(o.word)} → <b>${esc(o.suggest)}</b> <span class="mute">scene${o.scenes.length>1?'s':''} ${o.scenes.join(', ')}${o.common?' · common, usually fine':''}</span></label>`).join('')+
+    `<div class="actions"><button class="b s" id="sayAdd">Add the ticked words</button></div>`;
+  $('#sayAdd').onclick=guard(async()=>{const add=[...box.querySelectorAll('[data-say]:checked')].map(e=>r.words[+e.dataset.say]).map(o=>o.word+' = '+o.suggest);
+    if(!add.length)return;const cur=$('#f_sayas').value.trim();$('#f_sayas').value=(cur?cur+'\n':'')+add.join('\n');
+    S.project=await api(`/api/projects/${P().id}`,'PATCH',{say_as:$('#f_sayas').value});box.innerHTML='';toast2('Added.')})
+});
 const costText=c=>Object.entries(c||{}).map(([n,o])=>n+'\n'+Object.entries(o).map(([k,v])=>k+': '+v).join('\n')).join('\n\n');
 const costumePlan=guard(async(redo)=>{if(redo&&!confirm('Replace the costume list with a new one from the story? Your edits to the list are lost.'))return;await api(`/api/projects/${P().id}/costume-plan`,'POST',{redo});pollJobs()});
 const setsText=o=>Object.entries(o||{}).map(([k,v])=>k+': '+v).join('\n');
@@ -350,11 +366,19 @@ function renderStory(){
   </div><div class="col">
   ${refsCard()}
   ${locationsCard()}
+  <div class="card" data-acc="bible"><h2>Story bible <small>what the whole film is about, so every scene stays consistent with it</small></h2>
+    <textarea id="f_bible" style="min-height:150px" placeholder="Premise, arc, who wants what, the timeline. Press the button below and the writer drafts it from your story and scenes.">${esc(p.bible||'')}</textarea>
+    <div class="hint">The writer reads this before it writes every scene, together with what has already happened. Edit it freely: if the writer misunderstood the story, correct it here and write the scenes again. Scripts that are already written are not changed.</div>
+    <div class="actions"><button class="b s" onclick="storyPlan()">🧠 ${p.bible?'Plan how the scenes connect again':'Plan how the scenes connect'}</button><span class="hint">Needs the scenes first. It also fills "How this scene connects" for each scene.</span></div></div>
   <div class="card" data-acc="costumes"><h2>Costumes <small>what each character wears, decided once and copied word for word into every scene</small></h2>
     <textarea id="f_cost" style="min-height:130px" placeholder="Maya&#10;A: orange cotton kurta, beige salwar, loose braid&#10;B: white floral top, pink dupatta, jeans&#10;Raj&#10;A: grey crew-neck t-shirt, loose trousers">${esc(costText(p.costumes))}</textarea>
     <div class="hint">One name per block, then one line per outfit (A, B, C). The writer picks the outfit letter for each scene, and changes it only when the story gives a reason. Edit freely: scenes are updated when you click away.</div>
     <label class="check"><input type="checkbox" id="f_usecost" ${p.use_costumes===false?'':'checked'}> Let the writer plan the costumes when I plan the film. Untick to take the clothes from your photos only (add full-length outfit photos under each person).</label>
     <div class="actions"><button class="b s" onclick="costumePlan(false)">👗 ${Object.keys(p.costumes||{}).length?'Choose outfits for every scene':'Let the writer decide the costumes'}</button>${Object.keys(p.costumes||{}).length?'<button class="b s" onclick="costumePlan(true)">↻ New costume list from the story</button>':''}</div></div>
+  <div class="card" data-acc="sayas"><h2>Pronunciation <small>how the video model should spell hard words, without changing your script or subtitles</small></h2>
+    <textarea id="f_sayas" style="min-height:90px" placeholder="हँसती = हंसती&#10;हँसी = हंसी">${esc(sayText(p.say_as))}</textarea>
+    <div class="hint">One word per line: <b>word in your script = spelling to send to the video model</b>. Only the video prompt changes; the dialogue, the subtitles and the written script keep your spelling. Video models often misread the chandrabindu (ँ), so try the dot form (ं).</div>
+    <div class="actions"><button class="b s" onclick="speechCheck()">🔎 Find words that may be misread</button></div><div id="sayFound"></div></div>
   <div class="card" data-acc="sets"><h2>Sets and staging <small>the room never changes, people stay on their side of the frame, shots are varied</small></h2>
     <textarea id="f_sets" style="min-height:110px" placeholder="living room: grey sofa against the left wall, window on the right, door at the back, low table in the middle">${esc(setsText(p.sets))}</textarea>
     <div class="hint">One line per place: where the door, window and furniture are, seen from the main camera. The writer decides this once for each place and every scene copies it. Edit freely. Then each scene gets who stands where (left, centre, right), who faces which way, and a shot size and angle that vary, so the shots cut together.</div>
@@ -371,6 +395,8 @@ function renderStory(){
   $('#f_sets').onchange=guard(async()=>{S.project=await api(`/api/projects/${p.id}/sets`,'PUT',{text:$('#f_sets').value});toast2('Sets saved.')});
   $('#f_autodir').onchange=guard(async()=>{S.project=await api(`/api/projects/${p.id}`,'PATCH',{auto_director:$('#f_autodir').checked});toast2($('#f_autodir').checked?'The director pass will run after the scenes are written.':'The director pass is off. Run it from Tools when you want it.')});
   $('#f_usecost').onchange=guard(async()=>{S.project=await api(`/api/projects/${p.id}`,'PATCH',{use_costumes:$('#f_usecost').checked});toast2($('#f_usecost').checked?'The writer will plan costumes with the film.':'No costumes will be invented. Clothes come from your photos.')});
+  $('#f_sayas').onchange=guard(async()=>{S.project=await api(`/api/projects/${p.id}`,'PATCH',{say_as:$('#f_sayas').value});toast2('Pronunciation saved. It applies to the next video prompt.')});
+  $('#f_bible').onchange=guard(async()=>{S.project=await api(`/api/projects/${p.id}`,'PATCH',{bible:$('#f_bible').value});toast2('Story bible saved. It is used for the scenes you write next.')});
   $('#f_cost').onchange=guard(async()=>{S.project=await api(`/api/projects/${p.id}/costumes`,'PUT',{text:$('#f_cost').value});toast2('Costumes saved; scenes updated.')});
   const longNote=()=>{const n=Math.round(+$('#f_dur').value/+$('#f_clip').value);$('#longWarn').textContent=n>60?`${n} scenes in one go is a lot. The plan can get cut off. Raise “Context size” in Setup (32768 or more), or split the film into parts of 5-8 minutes.`:''};
   const applyMode=()=>{const on=$('#f_auto').checked;$('#timerLbl').style.display=on?'none':'';$('#narrLbl').style.display=on?'':'none';$('#f_dur').disabled=on;$('#f_dur').style.opacity=on?.35:1;
@@ -417,6 +443,7 @@ const bridgeShot=guard(async(i)=>{const p=P(),x=p.continuity.issues[i],n=contNum
   if(!confirm(`Add a new short shot after scene ${at} to fix this?\n\n${x.problem}\n\nThe writer plans it from the shots before and after, then writes it as a new scene. It starts unapproved, so nothing renders until you read it and tick Approved. You can delete it afterwards.`))return;
   await api(`/api/projects/${p.id}/continuity/${i}/add-shot`,'POST',{});toast2('The writer is planning the shot…');pollJobs()});
 const dismissNote=guard(async(i)=>{S.project=await api(`/api/projects/${P().id}/continuity/${i}/dismiss`,'POST',{});renderBoard()});
+const linksByRule=guard(async()=>{const r=await api(`/api/projects/${P().id}/links-by-rule`,'POST',{});S.project=r;render();toast2(r._links_changed?`${r._links_changed} scene start${r._links_changed>1?'s':''} changed.`:'Nothing to change: every start already follows the rule.')});
 const continuityCheck=guard(async()=>{await api(`/api/projects/${P().id}/continuity`,'POST',{});toast2('The script supervisor is reading the scenes…');pollJobs()});
 const makeSubs=guard(async()=>{const lang=prompt('Also translate the subtitles into (leave empty for none):','English');if(lang===null)return;await api(`/api/projects/${P().id}/subtitles`,'POST',{language:lang});toast2('Writing subtitles…');pollJobs()});
 function subLinks(p){return p.subtitles?p.subtitles.files.map(f=>`<a href="/film-file/${p.id}/${esc(f.file)}">⬇ ${esc(f.file)}${f.language?` (${esc(f.language)})`:''}</a>`).join(''):''}
@@ -547,6 +574,9 @@ function renderBoardInner(){
       <div class="grp">Plan the film</div><div class="gh">Run these once the scenes are written.</div>
       <button onclick="stagingPlan()">🎬 Plan positions and shots${mv?' again':''}</button>
       <button title="A second look: the writer reads each written scene and its neighbours and picks size, angle, type, camera move and length. Shots you set by hand are left alone." onclick="directorPass(true)">🎥 Director pass: choose the camera for each scene</button>
+      <button title="Continue from the last frame only when the same people, in the same place, in the same clothes carry on from the previous scene. Anything else starts a new shot. Starts you set by hand are left alone." onclick="linksByRule()">🔗 Set each clip's start by rule</button>
+      <button title="The writer reads all the scenes together and writes a story bible plus, for each scene, what carries over from the one before, what changes and what it sets up. The scripts you write next use it." onclick="storyPlan()">🧠 Plan how the scenes connect</button>
+      <button title="Ticks the right photo (name and age) for every character in every scene where you did not choose the photos by hand. Scenes you set by hand are left alone." onclick="rematch()">👥 Match characters to photos again</button>
       <button title="A script supervisor read: finds clothes, props, light, time and screen-side jumps between shots, with a fix for each." onclick="continuityCheck()">🔎 Check continuity</button>
       <hr><div class="grp">Fix the writing</div><div class="gh">When scenes are missing text or the prompts need redoing.</div>
       ${unwritten?`<button onclick="writeMissing()">✍ Write missing scripts (${unwritten})</button>`:''}
@@ -699,19 +729,33 @@ function drawFields(){
       ${b.shot_locked?`<div class="hint">You set this shot by hand, so the director pass leaves it alone. <a href="#" onclick="unlockShot('${b.id}');return false">Let the director decide again</a></div>`:(b.shot_why?`<div class="hint"><b>Director's note:</b> ${esc(b.shot_why)}</div>`:'')}
       <label>Camera (free text, added to the video prompt)</label><input data-f="camera" value="${esc(b.camera)}">
       <label>Sound</label><input data-f="sound" value="${esc(b.sound)}"></div></details>
+    <details class="dacc" data-dk="thread" ${op('thread',false)}><summary>How this scene connects <span class="sum">${esc(((b.thread||{}).changes||'').slice(0,60))||'not planned'}</span></summary><div class="dbody">
+      <div class="hint">The writer reads these when it writes this scene's script. Press “Plan how the scenes connect” in Tools to fill them for every scene, or write your own.</div>
+      <label>What carries over from the scene before</label><input data-thread="carries" value="${esc((b.thread||{}).carries)}">
+      <label>What changes by the end of this scene</label><input data-thread="changes" value="${esc((b.thread||{}).changes)}">
+      <label>What this scene sets up for later</label><input data-thread="sets_up" value="${esc((b.thread||{}).sets_up)}"></div></details>
+    <details class="dacc" data-dk="perf" ${op('perf',false)}><summary>Performance <span class="sum">${perfSummary(b)}</span></summary><div class="dbody">
+      <div class="hint">How the face and body change during the clip, in order. Each box covers an equal part of the clip (for example 0–5 s, 5–10 s, 10–15 s). Fill one box, two or all three. The action below stays as the setup.</div>
+      <div class="row"><div><label>Start from an example</label><select id="perfPreset" onchange="perfPreset(this.value)"><option value="">(choose to fill the boxes)</option>${PERF_PRESETS.map((x,k)=>`<option value="${k}">${x.name}</option>`).join('')}</select></div></div>
+      <label>First part</label><textarea data-perf="start" style="min-height:64px" placeholder="She smiles softly while rolling dough, looking just off-camera.">${esc((b.performance||{}).start)}</textarea>
+      <label>Middle part</label><textarea data-perf="middle" style="min-height:64px" placeholder="The smile slowly fades. Her hands slow down and stop. Her eyes grow glossy.">${esc((b.performance||{}).middle)}</textarea>
+      <label>Last part</label><textarea data-perf="end" style="min-height:64px" placeholder="Tears roll down her cheeks, her chin trembles, her hands rest still on the dough.">${esc((b.performance||{}).end)}</textarea>
+      <div class="actions"><button class="b s" onclick="clearPerf()">Clear</button></div></div></details>
     <details class="dacc" data-dk="look" ${op('look',false)}><summary>Action &amp; look <span class="sum">${esc((b.action||'').slice(0,60))}</span></summary><div class="dbody">
       <label>Action (English; use the cast names)</label><textarea data-f="action" style="min-height:100px">${esc(b.action)}</textarea>
-    ${Object.keys(P().costumes||{}).length?`<label>Outfits in this scene</label><div class="row">${Object.entries(P().costumes).filter(([n])=>(b.characters||[]).some(c=>c.replace(/\(.*?\)/g,'').trim().toLowerCase()===n.toLowerCase())).map(([n,o])=>`<div><label>${esc(n)}</label><select data-outfit="${esc(n)}"><option value="">(none)</option>${Object.entries(o).map(([k,v])=>`<option value="${esc(k)}" title="${esc(v)}" ${((b.outfits||{})[n]===k)?'selected':''}>${esc(k)}: ${esc(v.slice(0,38))}</option>`).join('')}</select></div>`).join('')}</div>`:''}
+    ${Object.keys(P().costumes||{}).length?`<label>Outfits in this scene</label><div class="row">${Object.entries(P().costumes).filter(([n])=>sceneWho(b).some(c=>{const k=n.replace(/[\(\[].*?[\)\]]/g,'').trim().toLowerCase();return c===k||c===k.split(/\s+/)[0]||k===c.split(/\s+/)[0]})).map(([n,o])=>`<div><label>${esc(n)}</label><select data-outfit="${esc(n)}"><option value="">(none)</option>${Object.entries(o).map(([k,v])=>`<option value="${esc(k)}" title="${esc(v)}" ${((b.outfits||{})[n]===k)?'selected':''}>${esc(k)}: ${esc(v.slice(0,38))}</option>`).join('')}</select></div>`).join('')}</div>`:''}
       <label>Wardrobe</label><input data-f="wardrobe" value="${esc(b.wardrobe)}">
       <details><summary>Scene card</summary>${CARD.map(([k,l])=>`<label>${l}</label><input data-card="${k}" value="${esc(card[k])}">`).join('')}
         <div class="hint">After editing the card, press “Rewrite this scene”.</div></details></div></details>
     <details class="dacc" data-dk="prompts" ${op('prompts',false)}><summary>Prompts <span class="sum">what the video and image models receive</span></summary><div class="dbody">
-     <details id="dPromptBox"><summary>MiniMax prompt that will be sent</summary><pre class="prompt" id="dPrompt">…</pre>
+     <details id="dPromptBox"><summary>MiniMax prompt that will be sent</summary><div class="hint">What MiniMax receives, picture by picture. The numbers match &lt;Picture n&gt; in the prompt.</div><div id="dInputs" class="inputs"></div><pre class="prompt" id="dPrompt">…</pre>
       <label>Your own prompt instead (leave empty to use the one above)</label><textarea data-f="prompt_override" style="min-height:70px">${esc(b.prompt_override)}</textarea></details>
     <details open><summary>Still image / LTX</summary>
       <label>Image prompt <button class="b s" onclick="copyP('image_prompt')">copy</button></label><textarea data-f="image_prompt" style="min-height:100px">${esc(b.image_prompt)}</textarea>
       <details id="sBox" ontoggle="if(this.open)loadStill()"><summary>Exactly what the still image model receives (${imgModelName()})</summary><div id="sPics" class="hint"></div><pre class="prompt" id="sPrompt" style="white-space:pre-wrap">…</pre><button class="b s" onclick="loadStill()">↻ Refresh</button></details>
-      <label>LTX video prompt</label><textarea data-f="video_prompt">${esc(b.video_prompt)}</textarea>
+      <label>LTX video prompt</label><div class="hint">Clapboard builds this in the LTX 2.5 style when the clip is rendered: shot and action first, then the camera, the spoken words in quotes, and the sound last. Type your own in <i>Your own prompt instead</i> below to use that.</div>
+      <button class="b s" onclick="showLtx()">Show the LTX prompt</button><pre id="ltxShow" class="hint" style="white-space:pre-wrap;display:none;margin-top:6px"></pre>
+      <input type="hidden" data-f="video_prompt" value="${esc(b.video_prompt)}">
       <label class="check"><input type="checkbox" data-f="still_follow" ${i&&b.still_follow!==false?'checked':''} ${i?'':'disabled'}> Still follows the previous scene’s still (untick when the place or time changes)</label>
       <div class="hint" style="margin:-2px 0 6px 24px">Ticked: the look matches the scene before, but colours can pile up and faces can drift. Unticked: made from your reference photos only. To switch it off for every scene, use Setup &rsaquo; Stills.</div>
       <label class="check"><input type="checkbox" data-f="use_still" ${b.use_still?'checked':''}> For a new shot, open the MiniMax clip on the selected still</label>
@@ -733,12 +777,30 @@ function drawFields(){
   document.querySelectorAll('#drawer [data-outfit]').forEach(el=>el.onchange=guard(async()=>{
     const o={...(curBeat().outfits||{})};if(el.value)o[el.dataset.outfit]=el.value;else delete o[el.dataset.outfit];
     S.project=await api(`/api/projects/${P().id}/beats/${b.id}`,'PATCH',{outfits:o});drawFields();drawMedia();loadPrompt()}));
+  {const o=b.outfits||{},names=Object.keys(o),w=(b.wardrobe||'').toLowerCase();S.wsync=S.wsync||{};
+   if(names.length&&names.some(n=>!w.includes(n.replace(/[\(\[].*?[\)\]]/g,'').trim().toLowerCase()))&&S.wsync[b.id]!==w){S.wsync[b.id]=w;
+     api(`/api/projects/${P().id}/beats/${b.id}`,'PATCH',{outfits:o}).then(pr=>{S.project=pr;if(S.open===b.id){const nb=curBeat();if(nb&&nb.wardrobe!==b.wardrobe)drawFields()}}).catch(()=>{})}}
+  document.querySelectorAll('#drawer [data-thread]').forEach(el=>el.onchange=guard(async()=>{const o={};document.querySelectorAll('#drawer [data-thread]').forEach(e=>o[e.dataset.thread]=e.value);
+    S.project=await api(`/api/projects/${P().id}/beats/${b.id}`,'PATCH',{thread:o});toast2('Saved. Use “Rewrite this scene” to write its script again.')}));
+  document.querySelectorAll('#drawer [data-perf]').forEach(el=>el.onchange=guard(async()=>{const o={};document.querySelectorAll('#drawer [data-perf]').forEach(e=>o[e.dataset.perf]=e.value);
+    S.project=await api(`/api/projects/${P().id}/beats/${b.id}`,'PATCH',{performance:o});drawFields();loadPrompt()}));
   document.querySelectorAll('#drawer [data-card]').forEach(el=>el.onchange=guard(async()=>{
     const c={...(curBeat().scene_card||{}),[el.dataset.card]:el.value};
     S.project=await api(`/api/projects/${P().id}/beats/${b.id}`,'PATCH',{scene_card:c})}));
   drawRefs();loadPrompt();if($('#drawer .dright'))$('#drawer .dright').scrollTop=keepL;
 }
-const loadPrompt=guard(async()=>{const id=S.open;if(!id)return;const r=await api(`/api/projects/${P().id}/beats/${id}/h3-prompt`);if(S.open===id&&$('#dPrompt')){$('#dPrompt').textContent=r.prompt||r.problem;const w=r.problem||r.warning;$('#dWarn').innerHTML=w?`<div class="warn">${esc(w)}</div>`:''}});
+const PERF_PRESETS=[
+ {name:'Happy, then sad, then crying',s:'{n} smiles softly and warmly, eyes bright, relaxed face.',m:'{n}\'s smile slowly fades over several seconds. Eyebrows draw together in the middle, eyes grow glossy, lips press together.',e:'Tears well up and roll down {n}\'s cheeks. The chin trembles, breathing is shaky, and the face stays held in grief with no smile.'},
+ {name:'Calm, then angry',s:'{n} listens with a calm, steady face.',m:'{n}\'s jaw tightens slowly and the eyes harden, the breathing deepens.',e:'{n} stares forward with cold anger, nostrils flared, eyebrows lowered, controlled and still.'},
+ {name:'Nervous, then relieved',s:'{n} looks tense, eyes darting, lips pressed, shoulders raised.',m:'The tension slowly loosens as {n} takes a breath and the shoulders drop.',e:'{n} breaks into a small relieved smile and lets out a soft laugh, eyes warm.'},
+ {name:'Hands busy while talking (kitchen)',s:'{n} works with both hands in slow, steady, repeating movements, speaking with a soft smile, eyes on the work.',m:'The hands slow down. {n} looks up, the smile fading, voice softer.',e:'The hands stop and rest still. {n}\'s expression is heavy and emotional, eyes wet.'},
+ {name:'Quiet grief, no tears',s:'{n} looks down, face still, eyes unfocused.',m:'{n} swallows, eyes glisten, lips press together as {n} holds back tears.',e:'{n} looks up slowly with wet eyes and a fragile, trembling expression.'}];
+const perfName=b=>{const c=(b.characters||[])[0];return c?String(c).replace(/\(.*?\)/g,'').trim().split(/\s+/)[0]:'The character'};
+const perfSummary=b=>{const p=b.performance||{};const n=['start','middle','end'].filter(k=>(p[k]||'').trim()).length;return n?n+' part'+(n>1?'s':'')+' set':'not set'};
+const perfPreset=guard(async k=>{if(k==='')return;const x=PERF_PRESETS[+k],b=curBeat(),n=perfName(b),f=t=>t.replace(/\{n\}/g,n);
+  S.project=await api(`/api/projects/${P().id}/beats/${b.id}`,'PATCH',{performance:{start:f(x.s),middle:f(x.m),end:f(x.e)}});drawFields();loadPrompt()});
+const clearPerf=guard(async()=>{S.project=await api(`/api/projects/${P().id}/beats/${curBeat().id}`,'PATCH',{performance:{}});drawFields();loadPrompt()});
+const loadPrompt=guard(async()=>{const id=S.open;if(!id)return;const r=await api(`/api/projects/${P().id}/beats/${id}/h3-prompt`);if(S.open===id&&$('#dPrompt')){$('#dPrompt').textContent=r.prompt||r.problem;const w=r.problem||r.warning;$('#dWarn').innerHTML=w?`<div class="warn">${esc(w)}</div>`:'';const ib=$('#dInputs');if(ib)ib.innerHTML=(r.inputs||[]).map(x=>`<div class="inp"><div class="th">${x.file&&x.folder?`<img src="${media(x.folder,x.file)}">`:`<span>${x.kind==='voice'?'🔊':'🎞'}</span>`}<b>${esc(String(x.n))}</b></div><small>${esc(x.label)}</small></div>`).join('')}});
 function drawRefs(){
   const b=curBeat();if(!b||!$('#dRefs'))return;
   $('#dRefs').innerHTML=P().refs.map(r=>`<div class="chip ${b.refs.includes(r.id)?'on':''}" onclick="toggleRef('${r.id}')"><img src="${media('refs',r.file)}">${esc(r.name)}${r.kind!=='place'&&r.age!=='adult'?` <small>(${esc(r.age)})</small>`:''}</div>`).join('')||'<span class="mute">Add references on the Story tab.</span>';
@@ -867,9 +929,10 @@ async function pollJobs(){
   let finished=false;
   jobs.forEach(j=>{if(['done','error','cancelled'].includes(j.status)&&!S.seenDone.has(j.id)){S.seenDone.add(j.id);if(S.jobsLoaded){finished=true;if(j.kind==='editor_export'&&j.status==='done')S.dl=j.pid;if(j.status==='error')toast(`${j.label} failed: ${j.error}`)}}});
   S.jobsLoaded=true;S.jobs=jobs;
-  const show=jobs.slice(-8);
+  const running=jobs.filter(j=>j.status==='running'),queued=jobs.filter(j=>j.status==='queued'),recent=jobs.filter(j=>!['running','queued'].includes(j.status)).slice(-2);
+  const show=[...running,...queued.slice(0,6),...recent],hid=Math.max(0,queued.length-6);
   $('#jobs').innerHTML=show.length?show.map(j=>`<div class="job ${j.status}"><b>${esc(j.label)}</b> <span class="mute">· ${j.status}</span>${j.status==='queued'||j.status==='running'?` <button class="x" style="font-size:12px" onclick="cancelJob('${j.id}')">cancel</button>`:''}
-    <div class="m" title="${esc(j.message)}">${esc(j.message)}</div>${j.status==='running'?`<div class="bar"><i style="width:${Math.round(j.progress*100)}%"></i></div>`:''}</div>`).join('')+`<button class="b s" style="flex:none" onclick="clearJobs()">clear</button>`:'<span class="mute">No jobs running. Image and video renders queue here and run one at a time.</span>';
+    <div class="m" title="${esc(j.message)}">${esc(j.message)}</div>${j.status==='running'?`<div class="bar"><i style="width:${Math.round(j.progress*100)}%"></i></div>`:''}</div>`).join('')+(hid?`<div class="job queued" style="flex:none"><b>+${hid} more queued</b></div>`:'')+(queued.length>1?`<button class="b s" style="flex:none" onclick="cancelQueued()" title="Stop everything that is waiting. The one that is running now keeps going.">cancel all waiting (${queued.length})</button>`:'')+`<button class="b s" style="flex:none" onclick="clearJobs()">clear</button>`:'<span class="mute">No jobs running. Image and video renders queue here and run one at a time.</span>';
   if(finished&&P()){
     S.project=await api('/api/projects/'+P().id);loadProjects();
     if(S.dl){const id=S.dl;S.dl=null;toast2('Export ready. Your download is starting.');location.href='/editor-export/'+id}
@@ -877,6 +940,8 @@ async function pollJobs(){
     if(S.open){const ae=document.activeElement;if(!(ae&&ae.closest&&ae.closest('#drawer')&&ae.matches('input,textarea')))drawFields();drawMedia()}
   }else if(S.open)drawMedia();
 }
+const showLtx=guard(async()=>{await new Promise(r=>setTimeout(r,250));const r=await api(`/api/projects/${P().id}/beats/${S.open}/ltx-prompt`);const e=$('#ltxShow');e.style.display='block';e.textContent=(r.own?'(your own prompt)\n':'')+r.prompt+(r.warnings&&r.warnings.length?'\n\n'+r.warnings.map(w=>'Note: '+w).join('\n'):'')});
+const cancelQueued=guard(async()=>{const q=(S.jobs||[]).filter(j=>j.status==='queued');if(!q.length||!confirm(`Cancel the ${q.length} waiting job(s)? The one running now keeps going.`))return;for(const j of q){try{await api(`/api/jobs/${j.id}/cancel`,'POST')}catch(e){}}pollJobs()});
 const cancelJob=guard(async id=>{await api(`/api/jobs/${id}/cancel`,'POST');pollJobs()});
 const clearJobs=guard(async()=>{await api('/api/jobs/clear','POST');pollJobs()});
 
