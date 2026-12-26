@@ -3253,7 +3253,7 @@ def selftest():
 def main():
     if "--selftest" in sys.argv:
         selftest()
-    port = os.environ.get("CLAPBOARD_PORT", 7860)
+    port = int(os.environ.get("CLAPBOARD_PORT", 7860))
     host = os.environ.get("CLAPBOARD_HOST", "127.0.0.1")
     url = f"http://{host}:{port}"
     
