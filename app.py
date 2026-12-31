@@ -2344,7 +2344,13 @@ def api_config():
                 c["minimax"][k] = (int(c["minimax"].get(k) or 0) // 32 * 32) or dflt
             c["minimax"]["timeline"] = bool(c["minimax"].get("timeline", True))
             c["minimax"]["max_chain"] = max(0, min(20, int(c["minimax"].get("max_chain") or 0)))
+            secrets_store.take_failures()  # forget leftovers from other saves
             save_cfg(c)
+            stuck = secrets_store.take_failures()
+        if stuck:
+            names = ", ".join(n.replace("llm.", "").replace("cloud.", "").replace(".api_key", " key") for n in stuck)
+            raise ApiError(f"Your other settings were saved, but the key could not be removed from the system's key store ({names}). "
+                           "It may come back after a restart. Remove it by hand (Windows: Credential Manager > Clapboard) and try again.", 500)
     return jsonify(public_cfg())
 
 
