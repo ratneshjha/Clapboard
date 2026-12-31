@@ -6,6 +6,7 @@ import os
 SERVICE = "Clapboard"
 PATHS = [("llm", "gemini", "api_key"), ("llm", "openai", "api_key"), ("cloud", "fal_key"), ("cloud", "ideogram_key")]
 _cache = {}
+FAILURES = []  # names of keys that could not be removed from the system store
 _state = {"ok": None}
 
 
@@ -82,11 +83,26 @@ def strip(c):
                 try:
                     kr.delete_password(SERVICE, n)
                 except Exception:
-                    pass
-                _cache[n] = ""
+                    pass  # "no such entry" also lands here, so ask the store what is really left
+                try:
+                    left = kr.get_password(SERVICE, n)
+                except Exception:
+                    left = _cache[n]  # cannot tell: assume it is still there
+                if left:
+                    # keep the cached key so the next start does not look as if it was removed; say so
+                    FAILURES.append(n)
+                else:
+                    _cache[n] = ""
         except Exception:
             _state["ok"] = False  # cannot reach the store: fall back to the file for everything
             return copy.deepcopy(c)
+    return out
+
+
+def take_failures():
+    """The keys that could not be removed from the system store since the last call (and forget them)."""
+    out = list(dict.fromkeys(FAILURES))
+    FAILURES.clear()
     return out
 
 

@@ -56,3 +56,57 @@ def test_keys_move_out_of_the_file_when_a_store_exists(monkeypatch):
     assert store["llm.gemini.api_key"] == "AIza-secret-key-123456"
     back = secrets_store.fill(json.loads(json.dumps(on_disk)))
     assert back["llm"]["gemini"]["api_key"] == "AIza-secret-key-123456"
+
+
+def _store(monkeypatch, fail_delete, forget_on_delete=True):
+    store = {"llm.gemini.api_key": "AIza-secret-key-123456"}
+    class KR:
+        def get_password(self, s, n): return store.get(n)
+        def set_password(self, s, n, v): store[n] = v
+        def delete_password(self, s, n):
+            if fail_delete:
+                raise RuntimeError("store locked")
+            store.pop(n, None)
+    monkeypatch.setattr(secrets_store, "_keyring", lambda: KR())
+    monkeypatch.setitem(secrets_store._state, "ok", True)
+    secrets_store._cache.clear()
+    secrets_store._cache["llm.gemini.api_key"] = "AIza-secret-key-123456"
+    secrets_store.FAILURES.clear()
+    return store
+
+
+EMPTY = {"llm": {"gemini": {"api_key": ""}, "openai": {"api_key": ""}}, "cloud": {"fal_key": "", "ideogram_key": ""}}
+
+
+def test_failed_delete_is_reported_and_key_kept(monkeypatch):
+    store = _store(monkeypatch, fail_delete=True)
+    secrets_store.strip(json.loads(json.dumps(EMPTY)))
+    assert secrets_store.take_failures() == ["llm.gemini.api_key"]
+    assert store["llm.gemini.api_key"]  # still in the store, so we must not pretend otherwise
+    assert secrets_store._cache["llm.gemini.api_key"] == "AIza-secret-key-123456"
+    back = secrets_store.fill(json.loads(json.dumps(EMPTY)))
+    assert back["llm"]["gemini"]["api_key"]  # consistent with what a restart would show
+
+
+def test_failed_delete_is_retried_on_next_save(monkeypatch):
+    _store(monkeypatch, fail_delete=True)
+    secrets_store.strip(json.loads(json.dumps(EMPTY)))
+    secrets_store.take_failures()
+    store_ok = _store(monkeypatch, fail_delete=False)
+    secrets_store.strip(json.loads(json.dumps(EMPTY)))
+    assert secrets_store.take_failures() == []
+    assert "llm.gemini.api_key" not in store_ok
+
+
+def test_delete_of_missing_entry_is_not_a_failure(monkeypatch):
+    store = _store(monkeypatch, fail_delete=True)
+    store.clear()  # already gone: the store says "no such entry"
+    secrets_store.strip(json.loads(json.dumps(EMPTY)))
+    assert secrets_store.take_failures() == []
+    assert secrets_store._cache["llm.gemini.api_key"] == ""
+
+
+def test_settings_save_reports_failed_delete(client, monkeypatch):
+    _store(monkeypatch, fail_delete=True)
+    r = client.put("/api/config", json={"llm": {"gemini": {"api_key": "-"}}})
+    assert r.status_code == 500 and "key store" in r.get_json()["error"]
